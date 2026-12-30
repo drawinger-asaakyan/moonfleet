@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Sound {
     /// Выстрел, урон снаряда задаёт калибр.
     Shot(f32),

@@ -57,6 +57,75 @@ impl Save {
     }
 }
 
+/// Что у каждого из двоих своё.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatSave {
+    pub ship: String,
+    pub levels: Levels,
+    pub trophies: u32,
+}
+
+/// Ход совместной кампании. Файл лежит у обоих, у каждого со своей стороны.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoopSave {
+    pub version: u32,
+    /// По номеру видно, та же ли это кампания.
+    pub id: u32,
+    pub wave: usize,
+    pub kills: u32,
+    pub talked: bool,
+    #[serde(default)]
+    pub looks: Looks,
+    pub me: SeatSave,
+    pub mate: SeatSave,
+}
+
+impl CoopSave {
+    pub fn new(
+        id: u32,
+        (wave, kills): (usize, u32),
+        talked: bool,
+        looks: Looks,
+        me: SeatSave,
+        mate: SeatSave,
+    ) -> CoopSave {
+        CoopSave {
+            version: VERSION,
+            id,
+            wave,
+            kills,
+            talked,
+            looks,
+            me,
+            mate,
+        }
+    }
+
+    /// Та же кампания глазами владельца файла.
+    pub fn solo(&self) -> Save {
+        let me = &self.me;
+        let progress = (self.wave, self.kills, me.trophies);
+        Save {
+            looks: self.looks,
+            ..Save::new(&me.ship, progress, me.levels, self.talked)
+        }
+    }
+
+    fn parse(text: &str) -> Result<CoopSave, String> {
+        let save: CoopSave = toml::from_str(text).map_err(|e| e.to_string())?;
+        if save.version != VERSION {
+            return Err(format!("версия {}", save.version));
+        }
+        let levels = save.me.levels.iter().chain(&save.mate.levels);
+        if levels.into_iter().any(|&l| l > MAX_LEVEL) || save.looks.iter().any(|&l| l >= LOOKS) {
+            return Err("неверная ступень или облик".into());
+        }
+        Ok(save)
+    }
+}
+
 /// Файл рядом с игрой, а для своего файла настроек рядом с ним: это другая кампания.
 pub fn path(config: Option<&Path>) -> Option<PathBuf> {
     match config {
@@ -65,25 +134,56 @@ pub fn path(config: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// Файл совместной кампании: одиночную он не задевает.
+pub fn coop_path(config: Option<&Path>) -> Option<PathBuf> {
+    match config {
+        Some(config) => Some(config.with_extension("coop.save.toml")),
+        None => Some(
+            std::env::current_exe()
+                .ok()?
+                .with_file_name("coop.save.toml"),
+        ),
+    }
+}
+
 /// Нет файла: `None`. Испорченный файл откладывается рядом, чтобы его не затереть.
 pub fn load(path: &Path) -> Result<Option<Save>, String> {
+    read(path, Save::parse)
+}
+
+pub fn load_coop(path: &Path) -> Result<Option<CoopSave>, String> {
+    read(path, CoopSave::parse)
+}
+
+fn read<T>(path: &Path, parse: fn(&str) -> Result<T, String>) -> Result<Option<T>, String> {
     let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    Save::parse(&text).map(Some).inspect_err(|_| {
+    parse(&text).map(Some).inspect_err(|_| {
         let _ = std::fs::rename(path, path.with_extension("broken.toml"));
     })
 }
 
 /// Пишет рядом и подменяет: сбой посреди записи старое сохранение не испортит.
-pub fn store(path: &Path, save: &Save) -> Result<(), String> {
+pub fn store(path: &Path, save: &impl Serialize) -> Result<(), String> {
     let text = toml::to_string(save).map_err(|e| e.to_string())?;
     let fresh = path.with_extension("new");
     std::fs::write(&fresh, text)
         .and_then(|()| std::fs::rename(&fresh, path))
         .map_err(|e| e.to_string())
+}
+
+/// Чужая или более ранняя кампания не затирает прежнюю: та откладывается в `*.old-НОМЕР.save.toml`.
+pub fn store_guest(path: &Path, save: &CoopSave) -> Result<(), String> {
+    let other = |old: &CoopSave| old.id != save.id || old.wave > save.wave;
+    if let Some(old) = load_coop(path).ok().flatten().filter(other) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let aside = name.replace(".save.toml", &format!(".old-{:08x}.save.toml", old.id));
+        std::fs::rename(path, path.with_file_name(aside)).map_err(|e| e.to_string())?;
+    }
+    store(path, save)
 }
 
 #[cfg(test)]

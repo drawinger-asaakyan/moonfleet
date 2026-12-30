@@ -196,6 +196,8 @@ pub struct Battle {
     pub pause: f64,
     pub enemy_error: f64,
     pub missile_damage: f64,
+    /// Во сколько раз враги прочнее, когда игроков двое.
+    pub coop_armor: f64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -217,6 +219,7 @@ impl Default for Battle {
             pause: 5.0,
             enemy_error: 0.09,
             missile_damage: 110.0,
+            coop_armor: 1.5,
         }
     }
 }
@@ -266,6 +269,7 @@ impl Config {
             ("flight.exhaust_velocity", f.exhaust_velocity),
             ("battle.pause", self.battle.pause),
             ("battle.missile_damage", self.battle.missile_damage),
+            ("battle.coop_armor", self.battle.coop_armor),
         ];
         for s in self.ships.iter().chain(&self.enemies) {
             positive.extend([

@@ -16,6 +16,8 @@ pub struct Shell {
     pub damage: f64,
     /// Чей: по своим не попадает.
     pub friendly: bool,
+    /// 1: выстрелил второй игрок кооператива.
+    pub owner: u8,
     pub age: f64,
 }
 
@@ -115,6 +117,7 @@ impl Ship {
                     vel: self.vel + shot * cfg.speed,
                     damage: cfg.damage,
                     friendly,
+                    owner: 0,
                     age: 0.0,
                 });
                 self.vel += shot * (-cfg.damage / self.mass());

@@ -25,9 +25,9 @@ pub struct Engine {
     /// Отклонение сопла от оси, рад.
     pub angle: f64,
     /// Сколько ещё компьютер считает сломанный двигатель исправным, с.
-    unnoticed: f64,
+    pub(crate) unnoticed: f64,
     /// Заказанная сила, делённая на массу корабля.
-    wanted: Vec2,
+    pub(crate) wanted: Vec2,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,11 +74,11 @@ pub struct Ship {
     /// Сколько ещё светится щит после удара.
     pub shield_flash: f64,
     /// Через сколько щит начнёт наливаться.
-    shield_wait: f64,
-    props: MassProps,
-    ground_time: f64,
-    air_time: f64,
-    hit_cooldown: f64,
+    pub(crate) shield_wait: f64,
+    pub(crate) props: MassProps,
+    pub(crate) ground_time: f64,
+    pub(crate) air_time: f64,
+    pub(crate) hit_cooldown: f64,
 }
 
 impl Ship {
@@ -653,6 +653,13 @@ impl Ship {
                 e.broken = false;
             }
         }
+    }
+
+    /// Экипаж покинул корабль: он падает.
+    pub fn abandon(&mut self) {
+        self.dead = true;
+        self.computer = false;
+        self.engines.iter_mut().for_each(|e| e.broken = true);
     }
 
     /// Ремонт и заправка между волнами.

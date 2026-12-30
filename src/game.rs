@@ -2,9 +2,11 @@ use crate::audio::{Cue, Sound};
 use crate::collision::collide;
 use crate::combat::Shell;
 use crate::config::{Config, Pixels, ShipConfig, ZOOM_STEPS};
+use crate::coop::{Act, Hold, Mate, Vote};
 use crate::effects::{Effects, Rng};
-use crate::enemy::Enemy;
+use crate::enemy::{Enemy, Origin};
 use crate::forge::{self, Levels, ALL};
+use crate::fx::{Fx, To};
 use crate::input::Key;
 use crate::missile::{passes, Missile, BLAST};
 use crate::physics::{Command, Event, Ship, DT};
@@ -27,7 +29,7 @@ const INTERLUDE: f64 = 3.5;
 /// Трофеи за отбитую волну сверх трофеев за врагов.
 const WAVE_BOUNTY: u32 = 20;
 /// Нажатия в первые мгновения новой сцены относятся ещё к бою.
-const DEAF_SECONDS: f64 = 0.35;
+pub(crate) const DEAF_SECONDS: f64 = 0.35;
 
 /// Что сейчас на экране.
 pub enum Stage {
@@ -96,20 +98,43 @@ pub struct Game {
     /// Облики собеседников: выбор игрока, новая кампания его не сбрасывает.
     pub looks: Looks,
     /// Волна отбита: сколько осталось до разговора.
-    interlude: Option<f64>,
+    pub(crate) interlude: Option<f64>,
     /// Волна, счёт и трофеи к началу волны: сюда возвращает повтор.
-    checkpoint: (usize, u32, u32),
+    pub(crate) checkpoint: (usize, u32, u32),
     /// Кадров в секунду, если игрок попросил показать.
     pub fps: Option<f64>,
     alarm: f64,
     /// Что уже доложено о состоянии корабля: двигатели, орудия.
-    reported: (usize, usize),
+    pub(crate) reported: (usize, usize),
     /// Номера врагов, о которых журнал уже рассказал.
     seen: Vec<usize>,
     /// Номер для следующего врага.
     next_id: u64,
     rng: Rng,
-    index: usize,
+    pub(crate) index: usize,
+    /// Напарник в кооперативе; у второго игрока здесь корабль создателя.
+    pub mate: Option<Box<Mate>>,
+    /// Бой считает другой компьютер, здесь его только показывают.
+    pub guest: bool,
+    /// Места временно поменяны: `ship` и остальное принадлежит напарнику.
+    pub(crate) swapped: bool,
+    /// Прицел в мировых координатах, если он пришёл по сети.
+    pub(crate) aim_at: Option<Vec2>,
+    pub vote: Vote,
+    /// Что показать напарнику; `None`: некому.
+    pub(crate) outbox: Option<Vec<Fx>>,
+    /// Что второй игрок просит сделать создателя.
+    pub(crate) acts: Vec<Act>,
+    /// Игра стоит и объясняет почему.
+    pub hold: Option<Hold>,
+    /// Игрок решил не ждать напарника.
+    pub(crate) go_alone: bool,
+    /// Задержка связи, мс.
+    pub ping: Option<f64>,
+    /// Номер совместной кампании.
+    pub(crate) coop_id: u32,
+    /// Растёт, когда меняются настройки боя: пора забыть старые рисунки.
+    pub epoch: u32,
 }
 
 impl Game {
@@ -164,6 +189,18 @@ impl Game {
             next_id: 1,
             rng: Rng::new(1),
             index: 0,
+            mate: None,
+            guest: false,
+            swapped: false,
+            aim_at: None,
+            vote: Vote::None,
+            outbox: None,
+            acts: Vec::new(),
+            hold: None,
+            go_alone: false,
+            ping: None,
+            coop_id: 0,
+            epoch: 0,
         };
         game.schedule_wave();
         game.camera = game.camera_goal();
@@ -177,12 +214,27 @@ impl Game {
         self.levels = Levels::default();
         (self.trophies, self.wave, self.kills) = (0, 0, 0);
         (self.interlude, self.next_wave) = (None, Some(0.0));
+        if let Some(m) = &mut self.mate {
+            (m.levels, m.trophies, m.banked) = (Levels::default(), 0, 0);
+            self.coop_id = crate::net::random() as u32;
+        }
         self.restart();
         self.talk();
     }
 
     /// Что записать, чтобы продолжить в другой раз. Вне кампании нечего.
     pub fn save(&self) -> Option<Save> {
+        let (progress, talked) = self.progress();
+        let ship = &self.base().name;
+        let looks = self.looks;
+        (self.campaign && self.mate.is_none() && !self.guest).then(|| Save {
+            looks,
+            ..Save::new(ship, progress, self.levels, talked)
+        })
+    }
+
+    /// Волна, счёт и трофеи для сохранения и был ли уже разговор.
+    pub(crate) fn progress(&self) -> ((usize, u32, u32), bool) {
         // Посреди боя верен счёт на начало волны.
         let fighting = self.next_wave.is_none() && self.interlude.is_none();
         let progress = if fighting {
@@ -191,12 +243,7 @@ impl Game {
             (self.wave, self.kills, self.trophies)
         };
         let talked = self.interlude.is_none() && !matches!(self.stage, Stage::Talk(_));
-        let ship = &self.base().name;
-        let looks = self.looks;
-        (self.campaign).then(|| Save {
-            looks,
-            ..Save::new(ship, progress, self.levels, talked)
-        })
+        (progress, talked)
     }
 
     /// Продолжает кампанию: с разговора, если его ещё не было, иначе с кузни.
@@ -215,22 +262,23 @@ impl Game {
         }
     }
 
-    fn enter(&mut self, stage: Stage) {
+    pub(crate) fn enter(&mut self, stage: Stage) {
+        self.clear_votes();
         self.stage = stage;
         self.stage_age = 0.0;
         self.trigger = false;
     }
 
-    fn talk(&mut self) {
+    pub(crate) fn talk(&mut self) {
         let waves = self.cfg.battle.waves.len();
         self.enter(Stage::Talk(Talk::new(story::scene(self.wave, waves))));
     }
 
     /// После разговора: в кузню, а перед самой первой волной сразу в бой.
-    fn end_talk(&mut self) {
+    pub(crate) fn end_talk(&mut self) {
         if self.wave > 0 {
             self.enter(Stage::Forge(0));
-            self.cue(Sound::Chime, self.ship.pos, 1.0);
+            self.toll(Sound::Chime, 1.0);
         } else {
             self.enter(Stage::Fight);
         }
@@ -242,7 +290,7 @@ impl Game {
     }
 
     /// Ставит улучшения на корабль, не сдвигая его с места.
-    fn refit(&mut self) {
+    pub(crate) fn refit(&mut self) {
         let old = &self.ship;
         let design = Design::new(&forge::apply(self.base(), &self.levels), &self.cfg);
         let mut ship = Ship::new(design, old.pos, &self.cfg);
@@ -253,7 +301,7 @@ impl Game {
     }
 
     /// Покупает улучшение или уходит в бой, если выбрана последняя строка.
-    fn buy(&mut self, row: usize) {
+    pub(crate) fn buy(&mut self, row: usize) {
         if row >= ALL.len() {
             self.enter(Stage::Fight);
             self.schedule_wave();
@@ -264,9 +312,9 @@ impl Game {
                 self.trophies -= price;
                 self.levels[row] += 1;
                 self.refit();
-                self.cue(Sound::Anvil, self.ship.pos, 1.0);
+                self.emit(self.own_cue(Sound::Anvil, 1.0), To::Me);
             }
-            _ => self.cue(Sound::Alarm, self.ship.pos, 0.6),
+            _ => self.emit(self.own_cue(Sound::Alarm, 0.6), To::Me),
         }
     }
 
@@ -316,6 +364,7 @@ impl Game {
     /// Щелчок левой кнопкой. false: это выстрел.
     pub fn click(&mut self) -> bool {
         match self.stage {
+            _ if self.hold.is_some() => {}
             _ if self.boot > 0.0 => self.press(Key::Confirm),
             Stage::Fight => return false,
             Stage::Talk(_) => self.press(Key::Confirm),
@@ -338,42 +387,117 @@ impl Game {
     }
 
     pub fn restart(&mut self) {
-        let computer = self.ship.computer;
-        let design = forge::apply(self.base(), &self.levels);
-        self.ship = Self::spawn(&design, &self.cfg, &self.terrain, 0.0);
-        self.ship.computer = computer;
+        self.respawn();
+        self.as_mate(|g| g.respawn());
         self.effects.particles.clear();
         self.enemies.clear();
         self.shells.clear();
         self.missiles.clear();
         self.log.clear();
         self.seen.clear();
-        self.reported = (0, 0);
         if !self.campaign {
             (self.wave, self.kills) = (0, 0);
         } else if self.next_wave.is_none() && self.interlude.is_none() {
             // Проигранная волна повторяется с теми же улучшениями.
             (self.wave, self.kills, self.trophies) = self.checkpoint;
+            if let Some(m) = &mut self.mate {
+                m.trophies = m.banked;
+            }
         }
         (self.wave_banner, self.shake) = (0.0, 0.0);
         if self.interlude.is_none() {
             self.schedule_wave();
         }
-        (self.leaving, self.left, self.hit) = (None, None, None);
+        self.left = None;
         self.camera = self.camera_goal();
     }
 
-    /// Доклад в журнал когитатора.
+    /// Новый целый корабль на старте.
+    pub(crate) fn respawn(&mut self) {
+        let computer = self.ship.computer;
+        let design = forge::apply(self.base(), &self.levels);
+        // Вдвоём встают по сторонам от середины.
+        let offset = match (&self.mate, self.swapped) {
+            (None, _) => 0.0,
+            (_, false) => -40.0,
+            (_, true) => 40.0,
+        };
+        self.ship = Self::spawn(&design, &self.cfg, &self.terrain, offset);
+        self.ship.computer = computer;
+        self.reported = (0, 0);
+        (self.leaving, self.hit) = (None, None);
+    }
+
+    /// Доклад в журнал когитатора, в кооперативе обоим.
     pub fn report(&mut self, text: impl Into<String>) {
-        self.log.push((self.time, text.into()));
-        if self.log.len() > 8 {
-            self.log.remove(0);
-        }
-        self.cue(Sound::Click, self.ship.pos, 1.0);
+        self.emit(Fx::Say(text.into()), To::All);
+    }
+
+    /// Доклад только тому, кого он касается.
+    pub fn tell(&mut self, text: impl Into<String>) {
+        self.emit(Fx::Say(text.into()), To::Me);
     }
 
     fn cue(&mut self, sound: Sound, at: Vec2, gain: f64) {
-        let way = at - self.ship.pos;
+        self.emit(Fx::Cue { sound, at, gain }, To::All);
+    }
+
+    /// Сигнал на мостике: каждый слышит его у себя.
+    pub(crate) fn toll(&mut self, sound: Sound, gain: f64) {
+        self.emit(self.own_cue(sound, gain), To::Me);
+        self.as_mate(|g| g.emit(g.own_cue(sound, gain), To::Me));
+    }
+
+    fn own_cue(&self, sound: Sound, gain: f64) -> Fx {
+        Fx::Cue {
+            sound,
+            at: self.ship.pos,
+            gain,
+        }
+    }
+
+    /// Взрыв: огонь, звук и дрожь экрана.
+    fn explode(&mut self, at: Vec2, drift: Vec2, size: f64) {
+        self.emit(Fx::Explode { at, drift, size }, To::All);
+    }
+
+    /// Показывает здесь и откладывает для напарника.
+    fn emit(&mut self, fx: Fx, to: To) {
+        let theirs = to == To::All || (to == To::Me && self.swapped);
+        let ours = to != To::Me || !self.swapped;
+        if let Some(outbox) = self.outbox.as_mut().filter(|_| theirs) {
+            outbox.push(fx.clone());
+        }
+        if ours {
+            self.play(fx);
+        }
+    }
+
+    pub(crate) fn play(&mut self, fx: Fx) {
+        match fx {
+            Fx::Cue { sound, at, gain } => self.hear(sound, at, gain),
+            Fx::Explode { at, drift, size } => {
+                self.effects.explosion(at, drift, size);
+                self.hear(Sound::Explosion(size as f32), at, 0.35 + size * 0.07);
+                self.shake_from(at, size * 0.2);
+            }
+            Fx::Puff { at, drift, size } => self.effects.explosion(at, drift, size),
+            Fx::Burst { at, amount, speed } => self.effects.burst(at, amount as usize, speed),
+            Fx::Sparks { at, back, amount } => self.effects.sparks(at, back, amount as usize),
+            Fx::Flash { at, vel } => self.effects.flash(at, vel),
+            Fx::Shake { at, power } => self.shake_from(at, power),
+            Fx::Say(text) => {
+                self.log.push((self.time, text));
+                if self.log.len() > 8 {
+                    self.log.remove(0);
+                }
+                self.hear(Sound::Click, self.ear(), 1.0);
+            }
+        }
+    }
+
+    pub(crate) fn hear(&mut self, sound: Sound, at: Vec2, gain: f64) {
+        let way = at - self.ear();
         self.cues.push(Cue {
             sound,
             pan: (way.x / 130.0).clamp(-0.8, 0.8) as f32,
@@ -381,17 +505,13 @@ impl Game {
         });
     }
 
-    /// Взрыв: огонь, звук и дрожь экрана.
-    fn explode(&mut self, at: Vec2, drift: Vec2, size: f64) {
-        self.effects.explosion(at, drift, size);
-        self.cue(Sound::Explosion(size as f32), at, 0.35 + size * 0.07);
-        self.shake_from(at, size * 0.2);
-    }
-
     pub fn press(&mut self, key: Key) {
         if key == Key::Abort {
             self.quit = true;
             return;
+        }
+        if self.hold.is_some() {
+            return self.press_hold(key);
         }
         if self.boot > 0.0 {
             // Любая клавиша пропускает заставку.
@@ -401,7 +521,11 @@ impl Game {
             }
         }
         let anywhere = matches!(key, Key::Mute | Key::Mono | Key::Pixels | Key::Fps);
-        if !anywhere && self.press_scene(key) {
+        if !anywhere && (self.guest || self.mate.is_some()) {
+            if !self.press_coop(key) {
+                return;
+            }
+        } else if !anywhere && self.press_scene(key) {
             return;
         }
         match key {
@@ -454,25 +578,15 @@ impl Game {
 
     /// Один шаг физики.
     pub fn step(&mut self, cmd: Command) {
-        if self.paused {
+        if self.paused || self.hold.is_some() {
             return;
         }
         if self.boot > 0.0 {
             self.boot -= DT;
             return;
         }
-        self.time += DT;
-        self.stage_age += DT;
-        if let Stage::Talk(talk) = &mut self.stage {
-            let before = talk.typed();
-            talk.age += DT;
-            // Слог на каждые три буквы.
-            if !talk.finished() && talk.typed() / 3 > before / 3 {
-                let lilt = 1.0 + (talk.typed() * 7 % 5) as f32 * 0.04;
-                let voice = Sound::Voice(talk.line().who.pitch() * lilt);
-                self.cue(voice, self.ship.pos, 1.0);
-            }
-        }
+        self.tick_scene();
+        self.settle_votes();
         if !matches!(self.stage, Stage::Fight) {
             return;
         }
@@ -483,28 +597,66 @@ impl Game {
             }
             return;
         }
+        self.fly(cmd);
+        if let Some(cmd) = self.mate.as_ref().map(|m| m.cmd) {
+            self.as_mate(|g| g.fly(cmd));
+        }
+        self.battle();
+        self.tick_effects();
+        self.check_arena();
+        self.as_mate(|g| g.check_arena());
+        self.follow();
+    }
+
+    /// Часы, искры и дрожь: от правил боя не зависят.
+    pub(crate) fn tick_effects(&mut self) {
+        let fade = |hit: Option<(f64, f64)>| hit.map(|(s, t)| (s, t - DT)).filter(|h| h.1 > 0.0);
+        self.hit = fade(self.hit);
+        if let Some(m) = &mut self.mate {
+            m.hit = fade(m.hit);
+        }
+        self.effects.step(&self.terrain, self.cfg.world.gravity);
+        self.shake *= 1.0 - DT * 6.0;
+    }
+
+    pub(crate) fn follow(&mut self) {
+        self.camera += (self.camera_goal() - self.camera) * (DT * 4.0);
+    }
+
+    /// Ход корабля по приказу.
+    fn fly(&mut self, cmd: Command) {
         let event = self.ship.step(cmd, &self.cfg, &self.terrain);
         if let Some(Event::Hit(_, speed)) = event {
             self.hit = Some((speed, 2.0));
         }
         self.show(event, self.ship.pos);
-        self.battle();
-        self.hit = self.hit.map(|(s, t)| (s, t - DT)).filter(|h| h.1 > 0.0);
-        self.effects.step(&self.terrain, self.cfg.world.gravity);
-        self.shake *= 1.0 - DT * 6.0;
-        self.check_arena();
-        self.camera += (self.camera_goal() - self.camera) * (DT * 4.0);
+    }
+
+    /// Время сцены и голос собеседника.
+    pub(crate) fn tick_scene(&mut self) {
+        self.time += DT;
+        self.stage_age += DT;
+        if let Stage::Talk(talk) = &mut self.stage {
+            let before = talk.typed();
+            talk.age += DT;
+            // Слог на каждые три буквы.
+            if !talk.finished() && talk.typed() / 3 > before / 3 {
+                let lilt = 1.0 + (talk.typed() * 7 % 5) as f32 * 0.04;
+                let voice = Sound::Voice(talk.line().who.pitch() * lilt);
+                self.hear(voice, self.ear(), 1.0);
+            }
+        }
     }
 
     /// Искры и взрывы от удара о грунт.
     fn show(&mut self, event: Option<Event>, ship: Vec2) {
         match event {
             Some(Event::Hit(at, speed)) => {
-                self.effects.burst(at, 30, speed);
+                self.burst(at, 30, speed);
                 self.cue(Sound::Crunch((speed / 15.0) as f32), at, 0.8);
             }
             Some(Event::Crash(at)) => {
-                self.effects.burst(at, 80, 18.0);
+                self.burst(at, 80, 18.0);
                 self.explode(ship, Vec2::ZERO, 12.0);
                 self.cue(Sound::Crunch(1.0), at, 1.0);
             }
@@ -512,13 +664,20 @@ impl Game {
         }
     }
 
+    fn burst(&mut self, at: Vec2, amount: u16, speed: f64) {
+        self.emit(Fx::Burst { at, amount, speed }, To::All);
+    }
+
     fn shake_from(&mut self, at: Vec2, power: f64) {
-        let near = 1.0 - (at - self.ship.pos).len() / 200.0;
+        let near = 1.0 - (at - self.ear()).len() / 200.0;
         self.shake = self.shake.max(power * near).min(3.0);
     }
 
     /// Мировая точка под прицелом.
     pub fn aim_point(&self) -> Vec2 {
+        if let Some(at) = self.aim_at {
+            return at;
+        }
         let (x, y) = (self.aim.0 as f64 + 0.5, self.aim.1 as f64 + 0.5);
         self.camera
             + v2(
@@ -535,7 +694,7 @@ impl Game {
     }
 
     /// Пуск по врагу, ближайшему к прицелу.
-    fn launch_missile(&mut self) {
+    pub(crate) fn launch_missile(&mut self) {
         if self.paused {
             return;
         }
@@ -548,28 +707,27 @@ impl Game {
             })
             .map(|e| e.id);
         if target.is_none() {
-            self.report("ЦЕЛЬ НЕ ЗАХВАЧЕНА");
+            self.tell("ЦЕЛЬ НЕ ЗАХВАЧЕНА");
         } else if let Some(m) = self.ship.launch(true, target) {
             self.cue(Sound::Launch, m.pos, 0.9);
             self.missiles.push(m);
-            self.report("РАКЕТА ОСВЯЩЕНА И ПУЩЕНА");
+            self.tell("РАКЕТА ОСВЯЩЕНА И ПУЩЕНА");
         } else if self.ship.missiles == 0 {
-            self.report("РАКЕТНЫЕ ШАХТЫ ПУСТЫ");
+            self.tell("РАКЕТНЫЕ ШАХТЫ ПУСТЫ");
         }
     }
 
     fn fly_missiles(&mut self, gravity: f64) {
         let mut missiles = std::mem::take(&mut self.missiles);
-        let own = self.ship.design.cfg.missile_power;
         missiles.retain_mut(|m| {
-            let power = if m.friendly { own } else { 1.0 };
             let target = if m.friendly {
                 let mut alive = self.enemies.iter().filter(|e| e.ship.alive());
                 let marked = alive.clone().find(|e| Some(e.id) == m.target);
                 // Цель погибла: берёт следующую.
                 marked.or_else(|| alive.next()).map(|e| &e.ship)
             } else {
-                Some(&self.ship).filter(|s| s.alive())
+                m.target = self.prey(m.target, m.pos);
+                self.player(m.target).filter(|s| s.alive())
             };
             let from = m.advance(target.map(|s| (s.pos, s.vel)), gravity);
             let to = m.pos;
@@ -579,13 +737,13 @@ impl Game {
             let mut ships: Vec<&mut Ship> = if m.friendly {
                 self.enemies.iter_mut().map(|e| &mut e.ship).collect()
             } else {
-                vec![&mut self.ship]
+                players(&mut self.ship, &mut self.mate).collect()
             };
             let hit = (ships.iter_mut())
                 .filter(|s| !s.crashed)
                 .find_map(|s| s.trace(from, to).map(|(_, at)| (s, at)));
             if let Some((ship, at)) = hit {
-                let power = self.cfg.battle.missile_damage * power;
+                let power = self.cfg.battle.missile_damage * m.power;
                 let blasts = ship.blast(at, BLAST, power);
                 let drift = ship.vel;
                 self.explode(at, drift, 7.0);
@@ -604,9 +762,9 @@ impl Game {
 
         // Писк, пока в игрока летит ракета.
         self.alarm -= DT;
-        if self.alarm <= 0.0 && self.ship.alive() && self.missiles.iter().any(|m| !m.friendly) {
+        if self.alarm <= 0.0 && self.anyone_alive() && self.missiles.iter().any(|m| !m.friendly) {
             self.alarm = 0.5;
-            self.cue(Sound::Alarm, self.ship.pos, 0.8);
+            self.toll(Sound::Alarm, 0.8);
         }
     }
 
@@ -618,27 +776,29 @@ impl Game {
             let Enemy {
                 ship: own, impact, ..
             } = &mut tail[0];
-            if let Some(ram) = collide(&mut self.ship, own) {
+            for (ship, hit) in seats(&mut self.ship, &mut self.hit, &mut self.mate) {
+                let Some(ram) = collide(ship, own) else {
+                    continue;
+                };
                 if own.design.cfg.warhead > 0.0 && own.alive() {
                     own.dead = true;
                     *impact = Some(ram.at);
                 }
                 if ram.speed > 4.0 {
-                    self.hit = Some((ram.speed, 2.0));
+                    *hit = Some((ram.speed, 2.0));
                 }
                 rams.push(ram);
             }
             rams.extend(head.iter_mut().filter_map(|e| collide(&mut e.ship, own)));
         }
         for ram in rams.into_iter().filter(|r| r.speed > 1.5) {
-            self.effects
-                .burst(ram.at, 6 + ram.speed as usize, ram.speed);
+            self.burst(ram.at, 6 + ram.speed as u16, ram.speed);
             self.cue(
                 Sound::Crunch((ram.speed / 30.0).min(1.0) as f32),
                 ram.at,
                 0.9,
             );
-            self.shake_from(ram.at, ram.speed * 0.06);
+            self.jolt(ram.at, ram.speed * 0.06);
             for blast in ram.blasts {
                 self.explode(blast, Vec2::ZERO, 5.0);
             }
@@ -649,7 +809,7 @@ impl Game {
     fn detonate(&mut self, at: Vec2, drift: Vec2, power: f64) {
         self.explode(at, drift, 12.0);
         let mut blasts = Vec::new();
-        for ship in std::iter::once(&mut self.ship)
+        for ship in players(&mut self.ship, &mut self.mate)
             .chain(self.enemies.iter_mut().map(|e| &mut e.ship))
             .filter(|s| !s.crashed)
         {
@@ -661,17 +821,21 @@ impl Game {
     }
 
     /// Новый враг `kind` (номер с единицы). О незнакомом рассказывает журнал.
-    fn add_enemy(&mut self, kind: usize, at: Vec2) {
-        let cfg = &self.cfg.enemies[kind - 1];
-        // Каждый круг враги крепче и бьют больнее: улучшения игрока тоже растут.
+    pub(crate) fn add_enemy(&mut self, kind: usize, at: Vec2) {
         let round = self.wave.saturating_sub(1) / self.cfg.battle.waves.len().max(1);
-        let mut tougher = cfg.clone();
-        tougher.armor *= 1.0 + 0.25 * round as f64;
-        tougher.gun.damage *= 1.0 + 0.2 * round as f64;
-        let ship = Ship::new(Design::new(&tougher, &self.cfg), at, &self.cfg);
+        let paired = self.mate.as_ref().is_some_and(|m| m.present);
+        let origin = Origin {
+            kind,
+            round,
+            paired,
+        };
+        let ship = Ship::new(origin.design(&self.cfg), at, &self.cfg);
+        let cfg = &self.cfg.enemies[kind - 1];
         let hint = format!("{}: {}", cfg.name.to_uppercase(), cfg.about);
         let known = cfg.about.is_empty() || self.seen.contains(&kind);
-        self.enemies.push(Enemy::new(ship, self.next_id));
+        let mut enemy = Enemy::new(ship, self.next_id);
+        enemy.origin = origin;
+        self.enemies.push(enemy);
         self.next_id += 1;
         if !known {
             self.seen.push(kind);
@@ -689,10 +853,10 @@ impl Game {
         );
         if s.alive() {
             if lost.0 > self.reported.0 {
-                self.report("ДВИГАТЕЛЬ УМОЛК. МОЛИТЕСЬ");
+                self.tell("ДВИГАТЕЛЬ УМОЛК. МОЛИТЕСЬ");
             }
             if lost.1 > self.reported.1 {
-                self.report("ОРУДИЕ ПОТЕРЯНО");
+                self.tell("ОРУДИЕ ПОТЕРЯНО");
             }
         }
         self.reported = lost;
@@ -703,8 +867,21 @@ impl Game {
         let gravity = self.cfg.world.gravity;
         let aim = self.aim_point();
         let mut fired = (self.ship).operate_guns(aim, self.trigger, gravity, true, &mut self.rng);
-        self.effects.smoulder(&self.ship);
-        self.effects.dust(&self.ship, &self.terrain);
+        for ship in std::iter::once(&self.ship).chain(partner(&self.mate)) {
+            self.effects.smoulder(ship);
+            self.effects.dust(ship, &self.terrain);
+        }
+        let seed = self.mate.as_ref().map_or(0, |m| m.shot_seed);
+        let helped = self.as_mate(|g| {
+            let (aim, mut rng) = (g.aim_point(), Rng::new(seed));
+            (g.ship).operate_guns(aim, g.trigger, gravity, true, &mut rng)
+        });
+        fired.extend(
+            helped
+                .into_iter()
+                .flatten()
+                .map(|s| Shell { owner: 1, ..s }),
+        );
 
         let places: Vec<Vec2> = self.enemies.iter().map(|e| e.ship.pos).collect();
         let mut enemies = std::mem::take(&mut self.enemies);
@@ -715,7 +892,9 @@ impl Game {
                 .map(|(_, p)| *p)
                 .collect();
             let locked = enemy.lock.is_some();
-            let orders = enemy.decide(&self.ship, &friends, &self.cfg, &self.terrain);
+            enemy.prey = self.prey(enemy.prey, enemy.ship.pos);
+            let target = self.player(enemy.prey).unwrap_or(&self.ship);
+            let orders = enemy.decide(target, &friends, &self.cfg, &self.terrain);
             if enemy.lock.is_some() && !locked {
                 self.cue(Sound::Alarm, enemy.ship.pos, 0.6);
             }
@@ -750,6 +929,9 @@ impl Game {
                 enemy.counted = true;
                 self.kills += 1;
                 self.trophies += ship.design.cfg.bounty;
+                if let Some(m) = &mut self.mate {
+                    m.trophies += ship.design.cfg.bounty;
+                }
                 self.explode(ship.pos, ship.vel, 9.0);
                 self.report("ЕРЕТИК ПОВЕРЖЕН. СЛАВА ОМНИССИИ");
                 let power = ship.design.cfg.warhead;
@@ -773,14 +955,18 @@ impl Game {
         }
 
         for s in &fired {
-            self.effects.flash(s.pos, s.vel * 0.05);
-            self.cue(Sound::Shot(s.damage as f32), s.pos, 0.3 + s.damage * 0.006);
+            // Свои выстрелы второй игрок уже увидел.
+            let to = if s.owner == 1 { To::Here } else { To::All };
+            for fx in shot(s) {
+                self.emit(fx, to);
+            }
         }
         self.shells.extend(fired);
         self.fly_shells(gravity);
         self.fly_missiles(gravity);
         self.ram();
         self.report_losses();
+        self.as_mate(|g| g.report_losses());
         self.run_waves();
     }
 
@@ -800,7 +986,7 @@ impl Game {
             let mut ships: Vec<&mut Ship> = if shell.friendly {
                 self.enemies.iter_mut().map(|e| &mut e.ship).collect()
             } else {
-                vec![&mut self.ship]
+                players(&mut self.ship, &mut self.mate).collect()
             };
             let hit = (ships.iter_mut())
                 .filter(|s| !s.crashed)
@@ -809,25 +995,25 @@ impl Game {
                 let dir = shell.vel * (1.0 / shell.vel.len());
                 let blasts = ship.strike(module, shell.damage, dir * shell.damage);
                 let drift = ship.vel;
-                self.effects
-                    .sparks(at, -dir, 4 + (shell.damage / 8.0) as usize);
+                self.sparks(at, -dir, 4 + (shell.damage / 8.0) as u16);
                 self.cue(Sound::Hit, at, 0.25 + shell.damage * 0.006);
                 if shell.damage > 30.0 {
-                    self.effects.explosion(at, drift, 2.0);
+                    let size = 2.0;
+                    self.emit(Fx::Puff { at, drift, size }, To::All);
                 }
                 let power = if shell.friendly {
                     0.0
                 } else {
                     0.012 * shell.damage
                 };
-                self.shake_from(at, power);
+                self.jolt(at, power);
                 for blast in blasts {
                     self.explode(blast, drift, 5.0);
                 }
                 return false;
             }
             if to.y <= self.terrain.height(to.x) {
-                self.effects.sparks(to, self.terrain.normal(to.x), 5);
+                self.sparks(to, self.terrain.normal(to.x), 5);
                 return false;
             }
             !shell.expired()
@@ -835,15 +1021,26 @@ impl Game {
         self.shells = shells;
     }
 
-    fn schedule_wave(&mut self) {
+    fn sparks(&mut self, at: Vec2, back: Vec2, amount: u16) {
+        self.emit(Fx::Sparks { at, back, amount }, To::All);
+    }
+
+    fn jolt(&mut self, at: Vec2, power: f64) {
+        self.emit(Fx::Shake { at, power }, To::All);
+    }
+
+    pub(crate) fn schedule_wave(&mut self) {
         let fight = !self.training && !self.cfg.battle.waves.is_empty();
         self.next_wave = fight.then_some(self.cfg.battle.pause);
         self.checkpoint = (self.wave, self.kills, self.trophies);
+        if let Some(m) = &mut self.mate {
+            m.banked = m.trophies;
+        }
     }
 
     fn run_waves(&mut self) {
         self.wave_banner = (self.wave_banner - DT).max(0.0);
-        if !self.ship.alive() {
+        if !self.anyone_alive() {
             return;
         }
         if let Some(t) = self.interlude {
@@ -861,19 +1058,32 @@ impl Game {
                 self.start_wave();
             }
         } else if self.wave > 0 && !self.training && self.enemies.iter().all(|e| e.counted) {
-            self.ship.repair();
+            self.recover();
+            self.as_mate(|g| g.recover());
             // Недолетевшие вражеские снаряды победу не портят.
             self.shells.retain(|s| s.friendly);
             self.missiles.retain(|m| m.friendly);
-            self.reported = (0, 0);
-            self.cue(Sound::Victory, self.ship.pos, 1.0);
+            self.toll(Sound::Victory, 1.0);
             self.report("РЕМОНТ ЗАВЕРШЁН, ДУХ МАШИНЫ ДОВОЛЕН");
             self.trophies += WAVE_BOUNTY;
+            if let Some(m) = &mut self.mate {
+                m.trophies += WAVE_BOUNTY;
+            }
             if self.campaign {
                 self.interlude = Some(INTERLUDE);
             } else {
                 self.schedule_wave();
             }
+        }
+    }
+
+    /// После победы: целого чинят, погибший получает корабль заново.
+    fn recover(&mut self) {
+        if self.ship.alive() {
+            self.ship.repair();
+            self.reported = (0, 0);
+        } else {
+            self.respawn();
         }
     }
 
@@ -886,7 +1096,7 @@ impl Game {
         self.wave += 1;
         self.next_wave = None;
         self.wave_banner = 2.5;
-        self.cue(Sound::Chime, self.ship.pos, 1.0);
+        self.toll(Sound::Chime, 1.0);
         self.report(format!("АУСПЕК: ЕРЕТИКОВ {}", list.len()));
         for (i, &kind) in list.iter().enumerate() {
             let side = if (i + self.wave).is_multiple_of(2) {
@@ -918,12 +1128,19 @@ impl Game {
         self.leaving = Some(rest);
         if rest <= 0.0 {
             self.leaving = None;
-            self.left = Some(LEFT_BATTLE_SECONDS);
+            if self.mate.is_some() {
+                // Напарник продолжает бой, поэтому повтора волны нет.
+                self.ship.abandon();
+                self.tell("КОРАБЛЬ БРОСИЛ БОЙ. ПОЗОР");
+            } else {
+                self.left = Some(LEFT_BATTLE_SECONDS);
+            }
         }
     }
 
     /// Упреждение по скорости и сдвиг в сторону прицела.
-    fn camera_goal(&self) -> Vec2 {
+    pub(crate) fn camera_goal(&self) -> Vec2 {
+        let ship = self.focus();
         let cell = v2(self.zoom, self.zoom * 2.0);
         let size = v2(self.view.0 as f64 * cell.x, self.view.1 as f64 * cell.y);
         let aim = v2(
@@ -932,22 +1149,63 @@ impl Game {
         );
         let limit = |v: f64, max: f64| v.clamp(-max, max);
         let lead = v2(
-            limit(self.ship.vel.x * 0.8, size.x * 0.25),
-            limit(self.ship.vel.y * 0.8, size.y * 0.2),
+            limit(ship.vel.x * 0.8, size.x * 0.25),
+            limit(ship.vel.y * 0.8, size.y * 0.2),
         );
         // В бою камера сдвигается к ближайшему врагу.
         let foe = self
-            .nearest_enemy(self.ship.pos)
-            .map(|e| e.pos - self.ship.pos)
+            .nearest_enemy(ship.pos)
+            .map(|e| e.pos - ship.pos)
             .filter(|d| d.len() < 260.0)
             .unwrap_or(Vec2::ZERO);
         let shift = lead + aim * 0.3 + foe * 0.35;
-        let mut goal =
-            self.ship.pos + v2(limit(shift.x, size.x * 0.33), limit(shift.y, size.y * 0.3));
+        let mut goal = ship.pos + v2(limit(shift.x, size.x * 0.33), limit(shift.y, size.y * 0.3));
         // Не тратим экран на подземелье.
         goal.y = goal.y.max(size.y / 2.0 - 6.0);
         goal
     }
+}
+
+/// Корабль напарника, если он в бою.
+fn partner(mate: &Option<Box<Mate>>) -> Option<&Ship> {
+    mate.as_ref().filter(|m| m.present).map(|m| &m.ship)
+}
+
+/// Корабли обоих игроков; отдельной функцией, чтобы не занимать всю игру.
+fn players<'a>(
+    own: &'a mut Ship,
+    mate: &'a mut Option<Box<Mate>>,
+) -> impl Iterator<Item = &'a mut Ship> {
+    let mate = mate.as_mut().filter(|m| m.present);
+    std::iter::once(own).chain(mate.map(|m| &mut m.ship))
+}
+
+type Seat<'a> = (&'a mut Ship, &'a mut Option<(f64, f64)>);
+
+/// То же вместе с отметкой о последнем ударе.
+fn seats<'a>(
+    own: &'a mut Ship,
+    hit: &'a mut Option<(f64, f64)>,
+    mate: &'a mut Option<Box<Mate>>,
+) -> impl Iterator<Item = Seat<'a>> {
+    let mate = mate.as_mut().filter(|m| m.present);
+    std::iter::once((own, hit)).chain(mate.map(|m| (&mut m.ship, &mut m.hit)))
+}
+
+/// Вспышка и звук выстрела.
+pub(crate) fn shot(s: &Shell) -> [Fx; 2] {
+    let gain = 0.3 + s.damage * 0.006;
+    [
+        Fx::Flash {
+            at: s.pos,
+            vel: s.vel * 0.05,
+        },
+        Fx::Cue {
+            sound: Sound::Shot(s.damage as f32),
+            at: s.pos,
+            gain,
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -1003,6 +1261,7 @@ mod tests {
             dir: v2(-1.0, 0.0),
             friendly: false,
             target: None,
+            power: 1.0,
             age: 0.0,
         });
         g.shells.push(Shell {
@@ -1010,6 +1269,7 @@ mod tests {
             vel: v2(200.0, 0.0),
             damage: 10.0,
             friendly: true,
+            owner: 0,
             age: 0.0,
         });
         run(&mut g, Command::default(), 0.05);
@@ -1026,6 +1286,7 @@ mod tests {
             dir: v2(-1.0, 0.0),
             friendly: false,
             target: None,
+            power: 1.0,
             age: 0.5,
         });
         run(&mut g, Command::default(), 5.0);

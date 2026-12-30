@@ -4,8 +4,10 @@ use crate::combat::lead;
 use crate::config::{Config, Tactic};
 use crate::effects::Rng;
 use crate::physics::{Command, Ship, DT};
+use crate::ship::Design;
 use crate::terrain::Terrain;
 use crate::vec2::{v2, Vec2};
+use serde::{Deserialize, Serialize};
 
 /// Дальше этого враг не стреляет, м.
 const FIRE_RANGE: f64 = 150.0;
@@ -14,11 +16,38 @@ const SNIPER_LOCK: f64 = 1.5;
 const SNIPER_FREEZE: f64 = 0.35;
 const SNIPER_PAUSE: f64 = 2.2;
 
+/// По этим числам корабль врага можно построить заново на другом компьютере.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Номер в `[[enemies]]` с единицы.
+    pub kind: usize,
+    /// Какой по счёту круг волн.
+    pub round: usize,
+    /// Вышел против двоих.
+    pub paired: bool,
+}
+
+impl Origin {
+    /// Каждый круг враги крепче и бьют больнее: улучшения игрока тоже растут.
+    pub fn design(self, cfg: &Config) -> Design {
+        let mut tougher = cfg.enemies[self.kind - 1].clone();
+        tougher.armor *= 1.0 + 0.25 * self.round as f64;
+        tougher.gun.damage *= 1.0 + 0.2 * self.round as f64;
+        if self.paired {
+            tougher.armor *= cfg.battle.coop_armor;
+        }
+        Design::new(&tougher, cfg)
+    }
+}
+
 pub struct Enemy {
     /// По номеру врага находят ракеты.
     pub id: u64,
     pub ship: Ship,
     pub rng: Rng,
+    pub origin: Origin,
+    /// За кем охотится: 0 создатель игры, 1 его напарник.
+    pub prey: Option<u64>,
     /// Уже посчитан сбитым.
     pub counted: bool,
     /// Сколько секунд лежит разбитым.
@@ -28,7 +57,7 @@ pub struct Enemy {
     error: Vec2,
     error_left: f64,
     /// Больше нуля: очередь, меньше: пауза.
-    burst: f64,
+    pub(crate) burst: f64,
     next_missile: f64,
     /// Куда смотрит луч снайпера, пока он целится.
     pub lock: Option<Vec2>,
@@ -58,6 +87,8 @@ impl Enemy {
             id: seed,
             ship,
             rng: Rng::new(seed),
+            origin: Origin::default(),
+            prey: None,
             counted: false,
             wreck_time: 0.0,
             jink: Vec2::ZERO,

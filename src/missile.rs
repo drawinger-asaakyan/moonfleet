@@ -22,8 +22,10 @@ pub struct Missile {
     /// Куда смотрит нос.
     pub dir: Vec2,
     pub friendly: bool,
-    /// Номер врага-цели; у вражеских ракет цель всегда игрок.
+    /// Номер врага-цели; у вражеских ракет: 0 создатель игры, 1 его напарник.
     pub target: Option<u64>,
+    /// Множитель урона.
+    pub power: f64,
     pub age: f64,
 }
 
@@ -81,6 +83,11 @@ impl Ship {
             dir,
             friendly,
             target,
+            power: if friendly {
+                self.design.cfg.missile_power
+            } else {
+                1.0
+            },
             age: 0.0,
         })
     }
