@@ -8,11 +8,13 @@ use moonfleet::audio::Audio;
 use moonfleet::config::{Config, Pixels};
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::{shift_down, Input, Key};
+use moonfleet::net;
 use moonfleet::physics::Clock;
 use moonfleet::render::Renderer;
 use moonfleet::save;
 use moonfleet::screen::{Buffer, Printer};
-use std::io;
+use moonfleet::wire::{self, Session, Trouble};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -22,15 +24,14 @@ const BOOT_SECONDS: f64 = 3.5;
 const FRAME: Duration = Duration::from_micros(16_667);
 
 fn main() -> ExitCode {
-    let path = match parse_args() {
-        Ok(p) => p,
+    let args = match parse_args() {
+        Ok(args) => args,
         Err(text) => {
             println!("{text}");
             return ExitCode::from(2);
         }
     };
-    let save = save::path(path.as_deref());
-    let result = Config::load(path).and_then(|cfg| run(cfg, save).map_err(|e| e.to_string()));
+    let result = start(args);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -40,14 +41,116 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args() -> Result<Option<PathBuf>, String> {
-    let usage = "Запуск: moonfleet [--config ФАЙЛ]";
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [] => Ok(None),
-        [flag, path] if flag == "--config" => Ok(Some(path.into())),
-        _ => Err(usage.into()),
+/// Как играем.
+enum Mode {
+    Solo,
+    /// Создать игру на этом порту.
+    Host(u16),
+    /// Подключиться; без адреса игра спросит.
+    Join(Option<String>),
+}
+
+struct Args {
+    config: Option<PathBuf>,
+    mode: Mode,
+    trouble: Trouble,
+}
+
+const USAGE: &str = "Запуск:
+  moonfleet                одиночная кампания
+  moonfleet --host         создать игру на двоих
+  moonfleet --join АДРЕС   подключиться к созданной игре
+Дополнительно:
+  --config ФАЙЛ            другой файл настроек и своя кампания
+  --port ЧИСЛО             другой порт у создателя, обычно 7777
+  --net-test delay=150,jitter=30,loss=5,cut=20-35
+                           нарочно плохая связь: мс, %, секунды от запуска";
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        config: None,
+        mode: Mode::Solo,
+        trouble: Trouble::default(),
+    };
+    let mut port = net::PORT;
+    let mut rest = std::env::args_os().skip(1).peekable();
+    while let Some(flag) = rest.next() {
+        let text = |v: Option<std::ffi::OsString>| v.and_then(|v| v.into_string().ok());
+        match flag.to_str() {
+            Some("--config") => args.config = Some(rest.next().ok_or(USAGE)?.into()),
+            Some("--host") => args.mode = Mode::Host(port),
+            Some("--join") => {
+                let address = rest.next_if(|v| !v.to_string_lossy().starts_with("--"));
+                args.mode = Mode::Join(text(address));
+            }
+            Some("--port") => {
+                let number = text(rest.next()).and_then(|v| v.parse().ok());
+                port = number.filter(|&p| p > 0).ok_or(USAGE)?;
+            }
+            Some("--net-test") => {
+                args.trouble = text(rest.next())
+                    .and_then(|v| Trouble::parse(&v))
+                    .ok_or(USAGE)?;
+            }
+            _ => return Err(USAGE.into()),
+        }
     }
+    if let Mode::Host(p) = &mut args.mode {
+        *p = port;
+    }
+    Ok(args)
+}
+
+fn start(args: Args) -> Result<(), String> {
+    let solo = matches!(args.mode, Mode::Solo);
+    let save = if solo {
+        save::path(args.config.as_deref())
+    } else {
+        save::coop_path(args.config.as_deref())
+    };
+    let (cfg, text) = Config::load_text(args.config)?;
+    let session = match args.mode {
+        Mode::Solo => None,
+        Mode::Host(port) => Some(
+            Session::host(port, text, args.trouble)
+                .map_err(|e| format!("порт {port} не открылся, игра уже создана? {e}"))?,
+        ),
+        Mode::Join(address) => {
+            let address = wire::address(&match address {
+                Some(address) => address,
+                None => ask_address()?,
+            })?;
+            Some(Session::join(address, args.trouble).map_err(|e| e.to_string())?)
+        }
+    };
+    run(cfg, save, session).map_err(|e| e.to_string())
+}
+
+/// Спрашивает адрес создателя и помнит последний.
+fn ask_address() -> Result<String, String> {
+    let file = std::env::current_exe()
+        .map(|p| p.with_file_name("coop-address.txt"))
+        .map_err(|e| e.to_string())?;
+    let last = std::fs::read_to_string(&file).unwrap_or_default();
+    let last = last.trim();
+    print!("Адрес создателя игры");
+    if !last.is_empty() {
+        print!(" (Enter: {last})");
+    }
+    print!(": ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(last.to_string());
+    }
+    wire::address(line)?;
+    // Не запомнился: спросим в следующий раз.
+    let _ = std::fs::write(&file, line);
+    Ok(line.to_string())
 }
 
 /// Возвращает терминал в обычный вид при любом выходе, включая panic.
@@ -101,7 +204,7 @@ fn enable_releases() -> bool {
     execute!(io::stdout(), event::PushKeyboardEnhancementFlags(flags)).is_ok()
 }
 
-fn run(cfg: Config, save_path: Option<PathBuf>) -> io::Result<()> {
+fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) -> io::Result<()> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -116,16 +219,13 @@ fn run(cfg: Config, save_path: Option<PathBuf>) -> io::Result<()> {
 
     let (w, h) = terminal::size()?;
     let mut game = Game::new(cfg, (w as usize, h as usize));
-    let stored = save_path.as_deref().map_or(Ok(None), save::load);
-    match &stored {
-        Ok(Some(save)) => game.resume(save),
-        _ => game.begin_campaign(),
+    let mut keeper = match &session {
+        None => Keeper::solo(&mut game, save_path),
+        Some(s) => Keeper::coop(&mut game, save_path, s.is_guest()),
+    };
+    if session.is_none() {
+        game.boot = BOOT_SECONDS;
     }
-    if stored.is_err() {
-        game.report("СОХРАНЕНИЕ ИСПОРЧЕНО, НАЧИНАЕМ ЗАНОВО");
-    }
-    let mut saved = stored.ok().flatten();
-    game.boot = BOOT_SECONDS;
     let volume = game.cfg.sound.volume;
     let audio = (volume > 0.0).then(|| Audio::open(volume as f32)).flatten();
     game.voice = audio.is_some();
@@ -194,17 +294,20 @@ fn run(cfg: Config, save_path: Option<PathBuf>) -> io::Result<()> {
 
         let ticks = clock.advance(now - last);
         last = now;
-        for _ in 0..ticks {
-            game.step(input.command());
+        if let Some(s) = &mut session {
+            s.receive(&mut game);
         }
-        let progress = game.save();
-        if progress != saved {
-            if let (Some(path), Some(save)) = (&save_path, &progress) {
-                if save::store(path, save).is_err() {
-                    game.report("КАМПАНИЯ НЕ СОХРАНИЛАСЬ");
-                }
+        for _ in 0..ticks {
+            match &mut session {
+                Some(s) => s.step(&mut game, input.command()),
+                None => game.step(input.command()),
             }
-            saved = progress;
+        }
+        if let Some(s) = &mut session {
+            s.send(&mut game);
+        }
+        if session.as_ref().is_none_or(Session::ready) {
+            keeper.keep(&mut game);
         }
         sound(&mut game, audio.as_ref());
         renderer.draw(&game, &mut frame);
@@ -216,8 +319,79 @@ fn run(cfg: Config, save_path: Option<PathBuf>) -> io::Result<()> {
             (counted, frames) = (now, 0);
         }
     }
+    if let Some(s) = &mut session {
+        s.close();
+    }
     Ok(())
 }
+
+/// Записывает кампанию, когда она продвинулась: одиночную и совместную в разные файлы.
+struct Keeper {
+    path: Option<PathBuf>,
+    solo: Option<save::Save>,
+    coop: Option<save::CoopSave>,
+}
+
+impl Keeper {
+    fn solo(game: &mut Game, path: Option<PathBuf>) -> Keeper {
+        let stored = path.as_deref().map_or(Ok(None), save::load);
+        match &stored {
+            Ok(Some(save)) => game.resume(save),
+            _ => game.begin_campaign(),
+        }
+        if stored.is_err() {
+            game.report(BROKEN);
+        }
+        Keeper {
+            path,
+            solo: stored.ok().flatten(),
+            coop: None,
+        }
+    }
+
+    fn coop(game: &mut Game, path: Option<PathBuf>, guest: bool) -> Keeper {
+        let stored = path.as_deref().map_or(Ok(None), save::load_coop);
+        game.guest = guest;
+        if let (true, Ok(Some(save))) = (guest, &stored) {
+            game.looks = save.looks;
+        }
+        if !guest {
+            game.open_seat();
+            match &stored {
+                Ok(Some(save)) => game.coop_resume(save),
+                _ => game.begin_campaign(),
+            }
+        }
+        if stored.is_err() {
+            game.tell(BROKEN);
+        }
+        Keeper {
+            path,
+            solo: None,
+            coop: stored.ok().flatten(),
+        }
+    }
+
+    fn keep(&mut self, game: &mut Game) {
+        let Some(path) = &self.path else { return };
+        let (solo, coop) = (game.save(), game.coop_save());
+        let mut done = Ok(());
+        if solo != self.solo {
+            done = solo.iter().try_for_each(|s| save::store(path, s));
+            self.solo = solo;
+        }
+        if coop != self.coop {
+            // Чужая кампания не должна затереть свою, поэтому прежняя откладывается.
+            done = (coop.iter()).try_for_each(|s| save::store_coop(path, s));
+            self.coop = coop;
+        }
+        if done.is_err() {
+            game.tell("КАМПАНИЯ НЕ СОХРАНИЛАСЬ");
+        }
+    }
+}
+
+const BROKEN: &str = "СОХРАНЕНИЕ ИСПОРЧЕНО, НАЧИНАЕМ ЗАНОВО";
 
 /// Windows будит поток раз в 15.6 мс, и кадры идут рывками. Просим точность в 1 мс.
 struct FineTimer;
@@ -298,7 +472,7 @@ fn sound(game: &mut Game, audio: Option<&Audio>) {
     let cues = std::mem::take(&mut game.cues);
     let Some(audio) = audio else { return };
     let fighting = matches!(game.stage, Stage::Fight);
-    let silent = game.muted || game.paused || game.boot > 0.0 || !fighting;
+    let silent = game.muted || game.paused || game.hold.is_some() || game.boot > 0.0 || !fighting;
     let engines = &game.ship.engines[..game.ship.design.main_engines];
     let level = engines.iter().map(|e| e.level).sum::<f64>() / engines.len().max(1) as f64;
     audio.engine(if silent { 0.0 } else { level as f32 }, game.ship.boosting);

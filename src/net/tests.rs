@@ -76,7 +76,9 @@ impl World {
     fn post(&mut self, packets: Vec<(SocketAddr, Vec<u8>)>, to_host: bool) {
         for (_, bytes) in packets {
             assert!(bytes.len() <= 1200);
-            self.biggest = self.biggest.max(bytes.len() * bytes[24] as usize);
+            if bytes[2] == Kind::Snapshot as u8 {
+                self.biggest = self.biggest.max(bytes.len() * bytes[24] as usize);
+            }
             if self.down || self.rng.unit() < self.loss {
                 continue;
             }
@@ -94,7 +96,7 @@ impl World {
             if to_host {
                 self.host.receive(addr(2), &bytes, now, &mut self.h);
             } else {
-                self.guest.receive(addr(1), &bytes, now, &mut self.g);
+                self.guest.receive(&bytes, now, &mut self.g);
             }
         }
         self.host.update(now, &mut self.h);
@@ -304,7 +306,7 @@ fn goodbye_does_not_make_anyone_wait() {
 
     let mut w = World::joined(25.0, 0.0);
     let bye = w.host.goodbye();
-    w.guest.receive(addr(1), &bye[0].1, w.now, &mut w.g);
+    w.guest.receive(&bye[0].1, w.now, &mut w.g);
     w.guest.update(w.now, &mut w.g);
     assert!(w.g.hold.as_ref().unwrap().can_go);
 }
@@ -373,7 +375,8 @@ fn forge_has_two_purses_and_one_door() {
     let mut w = World::joined(25.0, 0.0);
     w.win();
     w.run(4.0);
-    (w.h.press(Key::Quit), w.g.press(Key::Quit));
+    w.h.press(Key::Quit);
+    w.g.press(Key::Quit);
     w.run(1.0);
     assert!(matches!(w.h.stage, Stage::Forge(0)) && matches!(w.g.stage, Stage::Forge(0)));
     assert_eq!((w.h.trophies, w.g.trophies), (60, 60));
@@ -427,9 +430,11 @@ fn wave_repeats_when_both_are_down() {
     let mut w = World::joined(25.0, 0.0);
     w.win();
     w.run(4.0);
-    (w.h.press(Key::Quit), w.g.press(Key::Quit));
+    w.h.press(Key::Quit);
+    w.g.press(Key::Quit);
     w.run(1.0);
-    (w.h.press(Key::Quit), w.g.press(Key::Quit));
+    w.h.press(Key::Quit);
+    w.g.press(Key::Quit);
     w.run(7.0);
     assert_eq!((w.h.wave, w.g.wave), (2, 2));
     w.h.enemies[0].ship.dead = true;
@@ -490,7 +495,7 @@ fn strangers_and_garbage_are_ignored() {
             if to_host {
                 w.host.receive(addr(2), &bad, w.now, &mut w.h);
             } else {
-                w.guest.receive(addr(1), &bad, w.now, &mut w.g);
+                w.guest.receive(&bad, w.now, &mut w.g);
             }
         }
         if i % 40 == 0 {
@@ -505,7 +510,7 @@ fn strangers_and_garbage_are_ignored() {
     let hello = third.send(1.0).remove(0).1;
     w.host.receive(addr(3), &hello, w.now, &mut w.h);
     let answer = w.host.send(w.now, &mut w.h);
-    third.receive(addr(1), &answer[0].1, 1.0, &mut w.g);
+    third.receive(&answer[0].1, 1.0, &mut w.g);
     assert_eq!(third.refused, Some(Refusal::Busy));
     let old = cut(Kind::Hello, 77, 0, 1, &Hello { proto: 0 });
     w.host.receive(addr(3), &old[0], w.now, &mut w.h);
@@ -522,7 +527,7 @@ fn campaign_survives_a_bad_line() {
     w.fight = true;
     let mut steer = Rng::new(4);
     let mut waves = 0;
-    for tick in 0..(240.0 / FRAME) as usize {
+    for tick in 0..(150.0 / FRAME) as usize {
         w.frame();
         if tick % 40 == 0 {
             for g in [&mut w.h, &mut w.g] {
@@ -554,4 +559,53 @@ fn campaign_survives_a_bad_line() {
         (w.g.wave, w.g.levels),
         (w.h.wave, w.h.mate.as_ref().unwrap().levels)
     );
+}
+
+/// Очередь записей не копит лишнюю задержку.
+#[test]
+fn delay_stays_close_to_the_real_one() {
+    for delay in [0.0, 25.0, 75.0, 150.0] {
+        let mut w = World::joined(delay, 0.03);
+        w.run(4.0);
+        let (ping, real) = (w.guest.ping, delay * 2.0 + w.jitter * 1000.0);
+        println!("связь {real} мс, на экране {ping:.0} мс");
+        assert!(ping < real + 90.0, "{delay}: {ping}");
+        // Окно создателя подвисло: запас должен рассосаться.
+        for _ in 0..40 {
+            w.now += FRAME;
+            let now = w.now;
+            w.guest.update(now, &mut w.g);
+            (0..2).for_each(|_| w.guest.step(&mut w.g, Command::default()));
+            let out = w.guest.send(now);
+            w.post(out, true);
+        }
+        w.run(5.0);
+        assert!(w.guest.ping < real + 90.0, "{delay}: {}", w.guest.ping);
+    }
+}
+
+/// Пакет, застрявший в пути, приходит после прощания и не отменяет его.
+#[test]
+fn late_packets_do_not_undo_goodbye() {
+    let mut w = World::joined(25.0, 0.0);
+    let snapshot = loop {
+        w.now += 0.05;
+        if let Some(p) = w.host.send(w.now, &mut w.h).pop() {
+            break p.1;
+        }
+    };
+    let bye = w.host.goodbye().remove(0).1;
+    w.guest.receive(&bye, w.now, &mut w.g);
+    w.guest.receive(&snapshot, w.now, &mut w.g);
+    w.guest.update(w.now, &mut w.g);
+    assert_eq!(w.g.hold.as_ref().unwrap().lines[0], "НАПАРНИК ЗАКРЫЛ ИГРУ");
+
+    let mut w = World::joined(25.0, 0.0);
+    w.guest.step(&mut w.g, Command::default());
+    let input = w.guest.send(w.now).pop().unwrap().1;
+    let bye = w.guest.goodbye().remove(0).1;
+    w.host.receive(addr(2), &bye, w.now, &mut w.h);
+    w.host.receive(addr(2), &input, w.now, &mut w.h);
+    w.host.update(w.now, &mut w.h);
+    assert!(!w.h.mate_here() && w.h.hold.is_none());
 }

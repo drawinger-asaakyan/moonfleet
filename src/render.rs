@@ -101,10 +101,23 @@ pub struct Renderer {
     planet: Decal,
     ridges: [Ridge; 2],
     props: Props,
+    /// Для каких настроек боя нарисованы корабли.
+    epoch: u32,
 }
 
 impl Renderer {
     pub fn draw(&mut self, game: &Game, b: &mut Buffer) {
+        if self.epoch != game.epoch {
+            self.epoch = game.epoch;
+            self.sprites.clear();
+        }
+        self.scene(game, b);
+        if b.w >= MIN_SIZE.0 && b.h >= MIN_SIZE.1 && game.boot <= 0.0 {
+            ui::hold(game, b);
+        }
+    }
+
+    fn scene(&mut self, game: &Game, b: &mut Buffer) {
         if b.w < MIN_SIZE.0 || b.h < MIN_SIZE.1 {
             ui::blank(b);
             let y = b.h as i64 / 2;
@@ -156,6 +169,7 @@ impl Renderer {
     pub fn paint(&mut self, game: &Game, cells: (usize, usize)) -> &Canvas {
         // Сначала враги, корабль игрока поверх.
         let ships: Vec<(&Ship, bool)> = (game.enemies.iter().map(|e| (&e.ship, true)))
+            .chain(game.mate_ship().map(|s| (s, false)))
             .chain([(&game.ship, false)])
             .collect();
         for (s, enemy) in &ships {
@@ -518,6 +532,7 @@ fn noise(x: f64, y: f64, salt: u64) -> f64 {
 /// Свет струи на грунте: место и сила.
 fn jet_light(game: &Game) -> Vec<(f64, f64, bool)> {
     (game.enemies.iter().map(|e| &e.ship))
+        .chain(game.mate_ship())
         .chain([&game.ship])
         .flat_map(|s| (0..s.design.main_engines).map(move |i| (s, i)))
         .filter_map(|(s, i)| {

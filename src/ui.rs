@@ -161,8 +161,12 @@ pub fn draw(game: &Game, b: &mut Buffer) {
     dial_labels(game, &mut p);
     let y = p.b.h as i64 - 1;
     let help = "WASD тяга │ Space форсаж │ ЛКМ огонь │ ПКМ/Q ракета │ F дух │ Tab корабль │ T учения │ R повтор │ M звук │ Esc";
+    let help = match game.mate {
+        Some(_) => help.replace("T учения", "P пауза"),
+        None => help.to_string(),
+    };
     p.b.text(0, y, &" ".repeat(p.b.w), DIM);
-    p.b.centered(y, help, MID);
+    p.b.centered(y, &help, MID);
     messages(game, &mut p);
 }
 
@@ -313,6 +317,14 @@ fn auspex(game: &Game, p: &mut Panel) {
             &format!(" РАКЕТЫ В ВОЗДУХЕ: {incoming} "),
             State::Bad,
         );
+    } else if let Some(mate) = &game.mate {
+        let ping = game.ping.unwrap_or(0.0);
+        let text = match (mate.present, mate.ship.alive()) {
+            (false, _) => "НАПАРНИКА НЕТ".to_string(),
+            (_, false) => format!("НАПАРНИК СБИТ  {ping:.0} мс"),
+            _ => format!("НАПАРНИК {:.0}%  {ping:.0} мс", armour(&mate.ship) * 100.0),
+        };
+        p.b.text(x + 2, 12, &text, MID);
     } else {
         let vox = match (game.voice, game.muted) {
             (false, _) => "ВОКС: НЕТ СВЯЗИ",
@@ -335,7 +347,7 @@ pub fn radar(game: &Game, c: &mut Canvas) {
     // Пиксели бывают вытянутыми.
     let my = my * (kw * 2) as f64 / kh as f64;
     let sweep = (game.time * 0.45).fract() * w as f64;
-    let me = game.ship.pos;
+    let me = game.focus().pos;
     for x in 0..w {
         let wx = me.x + (x - w / 2) as f64 * mx;
         let ground = (h * 2 / 3) - ((game.terrain.height(wx) - me.y) / my).round() as i64;
@@ -369,6 +381,9 @@ pub fn radar(game: &Game, c: &mut Canvas) {
     }
     for e in game.enemies.iter().filter(|e| e.ship.alive()) {
         blip(e.ship.pos.x, e.ship.pos.y, true, HIGH);
+    }
+    if let Some(mate) = game.mate_ship().filter(|s| s.alive()) {
+        blip(mate.pos.x, mate.pos.y, true, MID);
     }
     blip(me.x, me.y, false, HIGH);
 }
@@ -558,20 +573,25 @@ fn journal(game: &Game, p: &mut Panel) {
 /// Подписи над врагами и стрелки к тем, кто за краем экрана.
 fn marks(game: &Game, b: &mut Buffer) {
     let (w, h) = (b.w as f64, b.h as f64);
-    for e in game.enemies.iter().filter(|e| e.ship.alive()) {
-        let d = e.ship.pos - game.camera;
+    let foes = game.enemies.iter().map(|e| (&e.ship, false));
+    let mate = game.mate_ship().map(|s| (s, true));
+    for (ship, friend) in foes.chain(mate).filter(|(s, _)| s.alive()) {
+        let d = ship.pos - game.camera;
         let (dx, dy) = (d.x / game.zoom, -d.y / (game.zoom * 2.0));
         if dx.abs() < w / 2.0 && dy.abs() < h / 2.0 {
-            let name = e.ship.design.cfg.name.to_uppercase();
-            let label = format!("{name} {:.0}%", armour(&e.ship) * 100.0);
-            let up = (e.ship.design.rows as f64 * 2.0 + 7.0) / (game.zoom * 2.0);
+            let name = match friend {
+                true => "НАПАРНИК".to_string(),
+                false => ship.design.cfg.name.to_uppercase(),
+            };
+            let label = format!("{name} {:.0}%", armour(ship) * 100.0);
+            let up = (ship.design.rows as f64 * 2.0 + 7.0) / (game.zoom * 2.0);
             let x = (w / 2.0 + dx) as i64 - label.chars().count() as i64 / 2;
             let y = (h / 2.0 + dy - up) as i64;
             // Подпись не должна торчать из-под приборов.
             let end = x + label.chars().count() as i64;
             let covered = (x < LEFT.0 && y < LEFT.1) || (end > b.w as i64 - RIGHT.0 && y < RIGHT.1);
             if !covered {
-                b.text(x, y, &label, HIGH);
+                b.text(x, y, &label, if friend { MID } else { HIGH });
             }
             continue;
         }
@@ -583,8 +603,13 @@ fn marks(game: &Game, b: &mut Buffer) {
             (false, _, true) => '↑',
             _ => '↓',
         };
-        let label = format!("{arrow}{:.0}м", (e.ship.pos - game.ship.pos).len());
-        let x = (w / 2.0 + dx * k) as i64 - 2;
+        let far = (ship.pos - game.focus().pos).len();
+        let label = match friend {
+            true => format!("{arrow}СВОЙ {far:.0}м"),
+            false => format!("{arrow}{far:.0}м"),
+        };
+        let last = b.w as i64 - label.chars().count() as i64;
+        let x = ((w / 2.0 + dx * k) as i64 - 2).min(last);
         let mut y = (h / 2.0 + dy * k) as i64;
         // Не под приборами.
         if x < LEFT.0 {
@@ -595,7 +620,7 @@ fn marks(game: &Game, b: &mut Buffer) {
         if x > b.w as i64 - (DIAL.0 * DIALS) as i64 - 8 {
             y = y.min(b.h as i64 - DIAL.1 as i64 - 4);
         }
-        b.inverse(x, y, &label, HIGH);
+        b.inverse(x, y, &label, if friend { MID } else { HIGH });
     }
 }
 
@@ -603,13 +628,23 @@ fn messages(game: &Game, p: &mut Panel) {
     let s = &game.ship;
     let (lines, urgent): (Vec<String>, bool) = if game.left.is_some() {
         (vec!["ВЫХОД ИЗ БОЯ: ПОЗОР".into()], true)
+    } else if s.crashed && game.anyone_alive() {
+        let lines = [
+            "КОРАБЛЬ РАЗБИТ",
+            "смотрите бой напарника",
+            "новый корабль дадут после победы",
+        ];
+        (lines.map(String::from).to_vec(), true)
     } else if s.crashed {
         let score = format!("волна {}, повержено {}", game.wave, game.kills);
         let end = "КОРАБЛЬ РАЗБИТ".to_string();
         let mut lines = vec![end, score];
         if game.campaign {
             lines.push("R: повторить волну с теми же улучшениями".into());
-            lines.push("N: новая кампания".into());
+            // Кампанию ведёт создатель игры.
+            if !game.guest {
+                lines.push("N: новая кампания".into());
+            }
         } else {
             lines.push("R: начать заново".into());
         }
@@ -656,6 +691,29 @@ fn messages(game: &Game, p: &mut Panel) {
             false,
         );
     }
+}
+
+/// Почему игра стоит: поверх любого экрана.
+pub fn hold(game: &Game, b: &mut Buffer) {
+    let Some(hold) = &game.hold else { return };
+    let mut p = Panel {
+        blink: true,
+        mono: game.mono,
+        b,
+    };
+    let y = (p.b.h as i64 - hold.lines.len() as i64 - 2) / 2;
+    notice(&mut p, y, &hold.lines, false);
+}
+
+/// Чего ждёт напарник или чего ждём от него. `None`: играем одни.
+pub fn consent(game: &Game) -> Option<&'static str> {
+    use crate::coop::Vote;
+    let mate = game.mate.as_ref().filter(|m| m.present)?;
+    Some(match (game.vote, mate.vote) {
+        (Vote::None, Vote::None) => "напарник ещё не готов",
+        (Vote::None, _) => "напарник ждёт вас",
+        _ => "ждём напарника",
+    })
 }
 
 fn notice(p: &mut Panel, y: i64, lines: &[String], urgent: bool) {

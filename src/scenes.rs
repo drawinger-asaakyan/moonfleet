@@ -331,6 +331,9 @@ pub fn talk(game: &Game, talk: &Talk, props: &mut Props, canvas: &mut Canvas, b:
     b.text(x, y + 10, "Enter: дальше   Esc: пропустить", MID);
     let end = x + text_w as i64 - count.chars().count() as i64;
     b.text(end, y + 10, &count, DIM);
+    if let Some(text) = ui::consent(game) {
+        b.text(x, y + 2, text, HIGH);
+    }
 }
 
 /// Раскладка кузни.
@@ -445,13 +448,19 @@ pub fn forge(
         let effect = ALL[row].effect(game.base(), game.levels[row]);
         b.text(x + 3, info, &effect, HIGH);
     }
-    let go = format!("{:^46}", "++ В БОЙ ++");
+    let go = match ui::consent(game) {
+        Some(text) => format!("{:^46}", format!("++ В БОЙ: {text} ++")),
+        None => format!("{:^46}", "++ В БОЙ ++"),
+    };
     if last {
         b.inverse(x + 2, l.row(ALL.len()) as i64, &go, HIGH);
     } else {
         b.text(x + 2, l.row(ALL.len()) as i64, &go, MID);
     }
-    let help = "W/S выбор  Enter купить  Esc в бой";
+    let help = match ui::consent(game) {
+        Some(_) => "W/S  Enter купить  Tab корабль  Esc готов",
+        None => "W/S выбор  Enter купить  Esc в бой",
+    };
     b.text(x + 3, y + l.list.h as i64 - 2, help, DIM);
 
     let (nx, ny) = (l.note.x, l.note.y);

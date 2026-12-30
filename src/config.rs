@@ -233,6 +233,11 @@ impl Config {
 
     /// Явный путь, иначе config.toml рядом с игрой или в текущей папке, иначе встроенный.
     pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
+        Config::load_text(explicit).map(|(cfg, _)| cfg)
+    }
+
+    /// Вместе с текстом файла: его отправляют второму игроку.
+    pub fn load_text(explicit: Option<PathBuf>) -> Result<(Config, String), String> {
         let beside_exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("config.toml")));
@@ -243,11 +248,12 @@ impl Config {
                 .find(|p| p.is_file())
         });
         match path {
-            None => Config::parse(DEFAULT),
+            None => Ok((Config::parse(DEFAULT)?, DEFAULT.into())),
             Some(p) => {
                 let text =
                     std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                Config::parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+                let cfg = Config::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+                Ok((cfg, text))
             }
         }
     }

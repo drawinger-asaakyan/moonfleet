@@ -644,6 +644,8 @@ pub struct Guest {
     /// Номер игры, в которую вошли.
     joined: Option<u64>,
     refused: Option<Refusal>,
+    /// Настройки боя создателя: понадобятся, если вести игру придётся самому.
+    config: String,
     /// Создатель попрощался.
     left: bool,
     began: f64,
@@ -678,6 +680,7 @@ impl Guest {
             token: random(),
             joined: None,
             refused: None,
+            config: String::new(),
             left: false,
             began: now,
             heard: now,
@@ -700,18 +703,19 @@ impl Guest {
         }
     }
 
+    pub fn config(&self) -> &str {
+        &self.config
+    }
+
     /// Есть что сохранять и с чем продолжать одному.
     pub fn synced(&self) -> bool {
         self.synced
     }
 
-    pub fn receive(&mut self, from: SocketAddr, bytes: &[u8], now: f64, game: &mut Game) {
+    pub fn receive(&mut self, bytes: &[u8], now: f64, game: &mut Game) {
         let Some(p) = Packet::parse(bytes).filter(|p| p.token == self.token) else {
             return;
         };
-        if from != self.host {
-            return;
-        }
         match p.kind {
             Kind::Refuse => self.refused = Assembler::default().add(&p),
             Kind::Welcome if self.joined != Some(p.host) => {
@@ -730,14 +734,15 @@ impl Guest {
                 *self = Guest {
                     token: self.token,
                     joined: Some(p.host),
+                    config: welcome.config,
                     began: self.began,
                     seq: self.seq,
                     ..Guest::new(self.host, now)
                 };
             }
-            Kind::Snapshot if self.joined == Some(p.host) => {
+            // После прощания могут дойти застрявшие снимки: они уже ничего не значат.
+            Kind::Snapshot if self.joined == Some(p.host) && !self.left => {
                 self.heard = now;
-                self.left = false;
                 if let Some(snapshot) = self.snapshots.add::<Snapshot>(&p) {
                     self.accept(snapshot, game);
                 }
@@ -1083,7 +1088,7 @@ fn smoke(game: &mut Game) {
     }
     for m in game.missiles.iter().filter(|m| m.burning()) {
         // Каждый третий шаг, как в среднем у создателя.
-        if (m.age / DT) as u64 % 3 == 0 {
+        if ((m.age / DT) as u64).is_multiple_of(3) {
             game.effects.trail(m.pos - m.dir * 2.0, m.dir * -12.0);
         }
     }

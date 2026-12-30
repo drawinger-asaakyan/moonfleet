@@ -2,6 +2,7 @@
 use moonfleet::canvas::{octant, Canvas};
 use moonfleet::combat::lead;
 use moonfleet::config::{Config, Pixels, DEFAULT};
+use moonfleet::coop::Hold;
 use moonfleet::enemy::Enemy;
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::Key;
@@ -141,17 +142,29 @@ fn screens(dir: &str, view: (usize, usize)) -> String {
         ("forge", view, 3, None),
         ("forge_small", (100, 30), 3, None),
         ("fight", view, 7, None),
+        ("coop_fight", view, 7, None),
+        ("coop_lost", view, 7, None),
+        ("coop_talk", (100, 30), 0, Some(1)),
+        ("coop_forge", (100, 30), 3, None),
     ] {
+        let fight = name.ends_with("fight") || name == "coop_lost";
         let mut game = Game::new(Config::parse(DEFAULT).expect("config"), view);
         game.pixels = Pixels::Octant;
         game.begin_campaign();
+        if name.starts_with("coop") {
+            game.open_seat();
+            let mate = game.mate.as_mut().expect("место");
+            mate.present = true;
+            mate.ship.pos += v2(35.0, 12.0);
+            game.ping = Some(42.0);
+        }
         game.wave = wave;
         game.trophies = 140;
-        if name != "fight" {
+        if !fight {
             game.levels = [2, 1, 0, 3, 1, 0, 0, 4];
         }
         game.stage = match talk_line {
-            _ if name == "fight" => Stage::Fight,
+            _ if fight => Stage::Fight,
             None => Stage::Forge(1),
             Some(at) => {
                 let mut talk = Talk::new(story::scene(wave, 12));
@@ -161,10 +174,10 @@ fn screens(dir: &str, view: (usize, usize)) -> String {
         };
         let (mut renderer, mut screen) = (Renderer::default(), Screen::new());
         let mut frame = Buffer::new(view.0, view.1);
-        let frames = if name == "fight" { 900 } else { 240 };
+        let frames = if fight { 900 } else { 240 };
         let (mut spent, mut bytes) = (0.0, 0);
         for _ in 0..frames {
-            if name == "fight" {
+            if fight {
                 autopilot(&mut game);
             }
             (0..2).for_each(|_| game.step(Command::default()));
@@ -172,6 +185,15 @@ fn screens(dir: &str, view: (usize, usize)) -> String {
             renderer.draw(&game, &mut frame);
             bytes += screen.diff(&frame).expect("diff").len();
             spent += start.elapsed().as_secs_f64() * 1000.0;
+        }
+        if name == "coop_lost" {
+            game.hold = Some(Hold {
+                lines: ["СВЯЗЬ ПОТЕРЯНА", "ждём ещё 12 с", "Esc: выйти"]
+                    .map(String::from)
+                    .to_vec(),
+                can_go: false,
+            });
+            renderer.draw(&game, &mut frame);
         }
         report += &format!(
             "{name}: {:.2} мс и {:.0} КБ на кадр\n",

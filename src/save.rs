@@ -176,7 +176,7 @@ pub fn store(path: &Path, save: &impl Serialize) -> Result<(), String> {
 }
 
 /// Чужая или более ранняя кампания не затирает прежнюю: та откладывается в `*.old-НОМЕР.save.toml`.
-pub fn store_guest(path: &Path, save: &CoopSave) -> Result<(), String> {
+pub fn store_coop(path: &Path, save: &CoopSave) -> Result<(), String> {
     let other = |old: &CoopSave| old.id != save.id || old.wave > save.wave;
     if let Some(old) = load_coop(path).ok().flatten().filter(other) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
