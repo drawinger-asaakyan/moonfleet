@@ -4,8 +4,9 @@ use crate::effects::Rng;
 use crate::game::Game;
 use crate::net::{random, Guest, Host, PORT};
 use crate::physics::Command;
+use crate::reach::{Door, Invite};
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{channel, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,10 @@ pub struct Wire {
 impl Wire {
     /// `port` 0: любой свободный.
     pub fn open(port: u16, trouble: Trouble) -> io::Result<Wire> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        Wire::over(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?, trouble)
+    }
+
+    pub fn over(socket: UdpSocket, trouble: Trouble) -> io::Result<Wire> {
         socket.set_nonblocking(true)?;
         let late = match trouble.delay + trouble.jitter > 0.0 {
             true => Some(postman(socket.try_clone()?)),
@@ -152,9 +156,62 @@ pub struct Session {
     role: Role,
     wire: Wire,
     trouble: Trouble,
+    trail: Option<Trail>,
+}
+
+/// Дорога через интернет: куда стучаться, пока напарник не ответил.
+struct Trail {
+    paths: Vec<SocketAddr>,
+    /// Роутер одного из игроков может не пустить.
+    doubtful: bool,
+    knocked: f64,
+}
+
+/// Как часто стучаться навстречу.
+const KNOCK_PAUSE: f64 = 0.2;
+
+impl Trail {
+    /// Чужие пакеты из интернета не слушаем.
+    fn knows(&self, ip: IpAddr) -> bool {
+        self.paths.iter().any(|path| path.ip() == ip)
+    }
+
+    fn notes(&self, now: f64) -> Vec<String> {
+        let mut notes = vec!["он тоже должен ввести ваш код"];
+        if now > 20.0 {
+            notes.push("роутеры не пускают напрямую?");
+            notes.push("что делать: README, «Игра через интернет»");
+        } else if self.doubtful {
+            notes.push("строгий роутер: может не получиться");
+        }
+        notes.into_iter().map(String::from).collect()
+    }
 }
 
 impl Session {
+    /// Через интернет: дверь уже открыта, код напарника получен.
+    pub fn meet(door: Door, mate: Invite, config: String, trouble: Trouble) -> io::Result<Session> {
+        let paths = mate.paths(&door.me);
+        let doubtful = mate.strict || door.me.strict;
+        let host = door.me.host;
+        let wire = Wire::over(door.socket, trouble)?;
+        let role = if host {
+            Role::Host(Box::new(Host::new(config, Vec::new())))
+        } else {
+            Role::Guest(Box::new(Guest::new(paths[0], wire.now())))
+        };
+        Ok(Session {
+            role,
+            wire,
+            trouble,
+            trail: Some(Trail {
+                paths,
+                doubtful,
+                knocked: -1.0,
+            }),
+        })
+    }
+
     pub fn host(port: u16, config: String, trouble: Trouble) -> io::Result<Session> {
         let wire = Wire::open(port, trouble)?;
         let host = Host::new(config, invitations(port));
@@ -162,6 +219,7 @@ impl Session {
             role: Role::Host(Box::new(host)),
             wire,
             trouble,
+            trail: None,
         })
     }
 
@@ -172,6 +230,7 @@ impl Session {
             role: Role::Guest(Box::new(guest)),
             wire,
             trouble,
+            trail: None,
         })
     }
 
@@ -191,9 +250,18 @@ impl Session {
     pub fn receive(&mut self, game: &mut Game) {
         let now = self.wire.now();
         for (from, bytes) in self.wire.receive() {
+            if (self.trail.as_ref()).is_some_and(|trail| !trail.knows(from.ip())) {
+                continue;
+            }
             match &mut self.role {
                 Role::Host(host) => host.receive(from, &bytes, now, game),
-                Role::Guest(guest) => guest.receive(&bytes, now, game),
+                Role::Guest(guest) => guest.receive(from, &bytes, now, game),
+            }
+        }
+        if let Some(trail) = &self.trail {
+            match &mut self.role {
+                Role::Host(host) => host.set_notes(trail.notes(now)),
+                Role::Guest(guest) => guest.set_notes(trail.notes(now)),
             }
         }
         match &mut self.role {
@@ -216,10 +284,22 @@ impl Session {
     /// Раз в кадр, после шагов физики.
     pub fn send(&mut self, game: &mut Game) {
         let now = self.wire.now();
-        let packets = match &mut self.role {
-            Role::Host(host) => host.send(now, game),
-            Role::Guest(guest) => guest.send(now),
+        let (mut packets, heard) = match &mut self.role {
+            Role::Host(host) => (host.send(now, game), host.hears(now)),
+            Role::Guest(guest) => (guest.send(now), guest.hears(now)),
         };
+        if let Some(trail) = self.trail.as_mut().filter(|_| !heard) {
+            // Просьбу впустить шлём по всем дорогам: ответит та, что открыта.
+            let known = packets.clone();
+            for path in &trail.paths {
+                let more = known.iter().filter(|p| p.0 != *path);
+                packets.extend(more.map(|p| (*path, p.1.clone())));
+            }
+            if now - trail.knocked > KNOCK_PAUSE {
+                trail.knocked = now;
+                packets.extend(trail.paths.iter().map(|path| (*path, vec![0])));
+            }
+        }
         self.wire.send(packets);
     }
 
@@ -250,6 +330,11 @@ impl Session {
         let mut host = Host::new(config, Vec::new());
         host.skip_lobby();
         self.role = Role::Host(Box::new(host));
+        if self.trail.is_some() {
+            // Роутер напарника запомнил эту дверь: остаёмся за ней.
+            game.tell("ВЫ СОЗДАТЕЛЬ, НАПАРНИКА ПОЗОВЁТ НОВЫЙ КОД");
+            return;
+        }
         // На том же компьютере порт может быть занят: тогда играем без приглашений.
         match Wire::open(PORT, self.trouble) {
             Ok(wire) => {

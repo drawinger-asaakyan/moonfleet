@@ -19,11 +19,12 @@ log=open(out,'w',encoding='utf8')
 k.SetConsoleTitleW(TITLE); subprocess.run('mode con: cols=150 lines=45',shell=True)
 hin=op('CONIN$')
 CFG=out.replace('.txt','.toml'); SAVE=CFG.replace('.toml','.coop.save.toml'); HOST=role=='host'
-args=[exe,'--config',CFG]+(['--host','--port',port] if HOST else ['--join','127.0.0.1:'+port])+([] if bad=='-' else ['--net-test',bad])
+NET=port=='internet' # по кодам, через настоящие серверы STUN
+args=[exe,'--config',CFG]+(['--host' if HOST else '--join','--internet'] if NET else ['--host','--port',port] if HOST else ['--join','127.0.0.1:'+port])+([] if bad=='-' else ['--net-test',bad])
 p=subprocess.Popen(args)
 VK={'w':0x57,'d':0x44,'a':0x41,'s':0x53,'f':0x46,' ':0x20,'\t':9,'\x1b':0x1b,'1':0x31,'r':0x52,'g':0x47,'t':0x54,'e':0x45,'q':0x51,'v':0x56,'m':0x4D,'+':0xBB,'-':0xBD,'\r':13,'F3':0x72,'p':0x50}
 def key(ch,down):
-    r=REC(); r.type=1; r.u.key=KEY(down,1,VK[ch],0,ch if len(ch)==1 else '\0',0); n=W.DWORD()
+    r=REC(); r.type=1; r.u.key=KEY(down,1,VK.get(ch,ord(ch[0])),0,ch if len(ch)==1 else '\0',0); n=W.DWORD()
     assert k.WriteConsoleInputW(hin,C.byref(r),1,C.byref(n)) and n.value==1
 class MOUSE(C.Structure): _fields_=[('pos',W._COORD),('btn',W.DWORD),('ctl',W.DWORD),('flags',W.DWORD)]
 class MREC(C.Structure): _fields_=[('type',W.WORD),('m',MOUSE)]
@@ -74,6 +75,16 @@ def talk_over():
     t=time.time()
     while 'Enter: дальше' in text() and time.time()-t<12: tap('\x1b'); time.sleep(.6)
 cut='cut=' in bad
+if NET:
+    CODE=re.compile(r'\b[0-9A-HJKMNP-TV-Z]{24}\b'); t=time.time()
+    while not CODE.search(text()) and time.time()-t<10: time.sleep(.1)
+    mine=CODE.search(text())[0]; say('свой код за','%.1f с'%(time.time()-t))
+    open(out+'.code','w').write(mine); other=out.replace('host','guest') if HOST else out.replace('guest','host')
+    while not (os.path.exists(other+'.code') and len(open(other+'.code').read())==24): time.sleep(.1)
+    if not HOST: time.sleep(4) # создатель успел войти раньше
+    for ch in mine[:-1]+'\r': tap(ch)
+    say('опечатку заметил', wait('Это не код',3))
+    for ch in open(other+'.code').read()+'\r': tap(ch)
 if HOST: say('ждёт напарника', wait('ЖДЁМ НАПАРНИКА',5)); shot('lobby')
 say('разговор начался', wait('напарник',15) and gone('ЖДЁМ НАПАРНИКА',15) and gone('ПОДКЛЮЧАЕМСЯ',15)); time.sleep(1); shot('talk'); talk_over()
 say('бой', wait('ВЫСОТА',10))

@@ -96,7 +96,7 @@ impl World {
             if to_host {
                 self.host.receive(addr(2), &bytes, now, &mut self.h);
             } else {
-                self.guest.receive(&bytes, now, &mut self.g);
+                self.guest.receive(addr(1), &bytes, now, &mut self.g);
             }
         }
         self.host.update(now, &mut self.h);
@@ -306,7 +306,7 @@ fn goodbye_does_not_make_anyone_wait() {
 
     let mut w = World::joined(25.0, 0.0);
     let bye = w.host.goodbye();
-    w.guest.receive(&bye[0].1, w.now, &mut w.g);
+    w.guest.receive(addr(1), &bye[0].1, w.now, &mut w.g);
     w.guest.update(w.now, &mut w.g);
     assert!(w.g.hold.as_ref().unwrap().can_go);
 }
@@ -495,7 +495,7 @@ fn strangers_and_garbage_are_ignored() {
             if to_host {
                 w.host.receive(addr(2), &bad, w.now, &mut w.h);
             } else {
-                w.guest.receive(&bad, w.now, &mut w.g);
+                w.guest.receive(addr(1), &bad, w.now, &mut w.g);
             }
         }
         if i % 40 == 0 {
@@ -510,7 +510,7 @@ fn strangers_and_garbage_are_ignored() {
     let hello = third.send(1.0).remove(0).1;
     w.host.receive(addr(3), &hello, w.now, &mut w.h);
     let answer = w.host.send(w.now, &mut w.h);
-    third.receive(&answer[0].1, 1.0, &mut w.g);
+    third.receive(addr(1), &answer[0].1, 1.0, &mut w.g);
     assert_eq!(third.refused, Some(Refusal::Busy));
     let old = cut(Kind::Hello, 77, 0, 1, &Hello { proto: 0 });
     w.host.receive(addr(3), &old[0], w.now, &mut w.h);
@@ -595,8 +595,8 @@ fn late_packets_do_not_undo_goodbye() {
         }
     };
     let bye = w.host.goodbye().remove(0).1;
-    w.guest.receive(&bye, w.now, &mut w.g);
-    w.guest.receive(&snapshot, w.now, &mut w.g);
+    w.guest.receive(addr(1), &bye, w.now, &mut w.g);
+    w.guest.receive(addr(1), &snapshot, w.now, &mut w.g);
     w.guest.update(w.now, &mut w.g);
     assert_eq!(w.g.hold.as_ref().unwrap().lines[0], "НАПАРНИК ЗАКРЫЛ ИГРУ");
 

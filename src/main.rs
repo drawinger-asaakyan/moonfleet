@@ -10,6 +10,7 @@ use moonfleet::game::{Game, Stage};
 use moonfleet::input::{shift_down, Input, Key};
 use moonfleet::net;
 use moonfleet::physics::Clock;
+use moonfleet::reach::{self, Door, Invite};
 use moonfleet::render::Renderer;
 use moonfleet::save;
 use moonfleet::screen::{Buffer, Printer};
@@ -48,11 +49,16 @@ enum Mode {
     Host(u16),
     /// Подключиться; без адреса игра спросит.
     Join(Option<String>),
+    /// Через интернет, по кодам: создать или подключиться.
+    Internet {
+        host: bool,
+    },
 }
 
 struct Args {
     config: Option<PathBuf>,
     mode: Mode,
+    port: u16,
     trouble: Trouble,
 }
 
@@ -60,6 +66,8 @@ const USAGE: &str = "Запуск:
   moonfleet                одиночная кампания
   moonfleet --host         создать игру на двоих
   moonfleet --join АДРЕС   подключиться к созданной игре
+  moonfleet --host --internet, moonfleet --join --internet
+                           то же через интернет, по кодам
 Дополнительно:
   --config ФАЙЛ            другой файл настроек и своя кампания
   --port ЧИСЛО             другой порт у создателя, обычно 7777
@@ -70,9 +78,10 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         config: None,
         mode: Mode::Solo,
+        port: net::PORT,
         trouble: Trouble::default(),
     };
-    let mut port = net::PORT;
+    let (mut port, mut internet) = (net::PORT, false);
     let mut rest = std::env::args_os().skip(1).peekable();
     while let Some(flag) = rest.next() {
         let text = |v: Option<std::ffi::OsString>| v.and_then(|v| v.into_string().ok());
@@ -83,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
                 let address = rest.next_if(|v| !v.to_string_lossy().starts_with("--"));
                 args.mode = Mode::Join(text(address));
             }
+            Some("--internet") => internet = true,
             Some("--port") => {
                 let number = text(rest.next()).and_then(|v| v.parse().ok());
                 port = number.filter(|&p| p > 0).ok_or(USAGE)?;
@@ -98,6 +108,14 @@ fn parse_args() -> Result<Args, String> {
     if let Mode::Host(p) = &mut args.mode {
         *p = port;
     }
+    if internet {
+        args.mode = match args.mode {
+            Mode::Host(_) => Mode::Internet { host: true },
+            Mode::Join(None) => Mode::Internet { host: false },
+            _ => return Err(USAGE.into()),
+        };
+    }
+    args.port = port;
     Ok(args)
 }
 
@@ -115,6 +133,10 @@ fn start(args: Args) -> Result<(), String> {
             Session::host(port, text, args.trouble)
                 .map_err(|e| format!("порт {port} не открылся, игра уже создана? {e}"))?,
         ),
+        Mode::Internet { host } => {
+            let (door, mate) = swap_codes(host, args.port)?;
+            Some(Session::meet(door, mate, text, args.trouble).map_err(|e| e.to_string())?)
+        }
         Mode::Join(address) => {
             let address = wire::address(&match address {
                 Some(address) => address,
@@ -124,6 +146,49 @@ fn start(args: Args) -> Result<(), String> {
         }
     };
     run(cfg, save, session).map_err(|e| e.to_string())
+}
+
+/// Показывает свой код и ждёт код напарника.
+fn swap_codes(host: bool, port: u16) -> Result<(Door, Invite), String> {
+    println!("ИГРА ЧЕРЕЗ ИНТЕРНЕТ\n\nУзнаю ваш внешний адрес...");
+    let door = Door::open(port, host, reach::SERVERS)?;
+    let _keeper = door.keep_open().map_err(|e| e.to_string())?;
+    let code = door.me.code();
+    println!("\nВаш код:\n\n    {code}\n");
+    println!("Отправьте его напарнику, а он пусть отправит вам свой. Окно не закрывайте.");
+    println!("Код действует, пока открыто это окно. В нём ваш адрес в сети: только для своих.");
+    if door.me.strict {
+        println!("\nВаш роутер строгий, соединение может не получиться. Тогда поможет README.");
+    }
+    loop {
+        print!("\nКод напарника: ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        if io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err("код напарника не введён".into());
+        }
+        let Some(mate) = Invite::find(&line) else {
+            if !line.trim().is_empty() {
+                println!("Это не код или в нём опечатка. Скопируйте его целиком.");
+            }
+            continue;
+        };
+        if mate == door.me {
+            println!("Это ваш код, а нужен код напарника.");
+        } else if mate.host == host {
+            println!("Вы оба выбрали одно и то же: один создаёт игру, другой подключается.");
+        } else {
+            if mate.strict && door.me.strict {
+                println!("У обоих строгие роутеры, скорее всего не соединится. Пробую...");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            return Ok((door, mate));
+        }
+    }
 }
 
 /// Спрашивает адрес создателя и помнит последний.

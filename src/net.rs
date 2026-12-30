@@ -447,6 +447,16 @@ impl Host {
         }
     }
 
+    /// Что показать под словами «ждём напарника».
+    pub fn set_notes(&mut self, notes: Vec<String>) {
+        self.addresses = notes;
+    }
+
+    /// Напарник на связи прямо сейчас.
+    pub fn hears(&self, now: f64) -> bool {
+        (self.peer.as_ref()).is_some_and(|peer| now - peer.heard < SILENCE)
+    }
+
     /// Не ждать напарника у входа: игра уже идёт.
     pub fn skip_lobby(&mut self) {
         self.waiting = false;
@@ -646,6 +656,8 @@ pub struct Guest {
     refused: Option<Refusal>,
     /// Настройки боя создателя: понадобятся, если вести игру придётся самому.
     config: String,
+    /// Подсказки вместо адреса, пока нет связи.
+    notes: Option<Vec<String>>,
     /// Создатель попрощался.
     left: bool,
     began: f64,
@@ -681,6 +693,7 @@ impl Guest {
             joined: None,
             refused: None,
             config: String::new(),
+            notes: None,
             left: false,
             began: now,
             heard: now,
@@ -707,15 +720,27 @@ impl Guest {
         &self.config
     }
 
+    /// Игра через интернет: свои подсказки, пока соединения нет.
+    pub fn set_notes(&mut self, notes: Vec<String>) {
+        self.notes = Some(notes);
+    }
+
+    /// Создатель на связи прямо сейчас.
+    pub fn hears(&self, now: f64) -> bool {
+        self.joined.is_some() && now - self.heard < SILENCE
+    }
+
     /// Есть что сохранять и с чем продолжать одному.
     pub fn synced(&self) -> bool {
         self.synced
     }
 
-    pub fn receive(&mut self, bytes: &[u8], now: f64, game: &mut Game) {
+    pub fn receive(&mut self, from: SocketAddr, bytes: &[u8], now: f64, game: &mut Game) {
         let Some(p) = Packet::parse(bytes).filter(|p| p.token == self.token) else {
             return;
         };
+        // Номер знает только наш создатель: отвечаем туда, откуда он дошёл.
+        self.host = from;
         match p.kind {
             Kind::Refuse => self.refused = Assembler::default().add(&p),
             Kind::Welcome if self.joined != Some(p.host) => {
@@ -735,6 +760,7 @@ impl Guest {
                     token: self.token,
                     joined: Some(p.host),
                     config: welcome.config,
+                    notes: self.notes.take(),
                     began: self.began,
                     seq: self.seq,
                     ..Guest::new(self.host, now)
@@ -768,11 +794,14 @@ impl Guest {
                 can_go: self.synced,
             })
         } else if !self.synced {
-            let mut lines = vec![format!("ПОДКЛЮЧАЕМСЯ К {}", self.host)];
+            let mut lines = match &self.notes {
+                Some(notes) => [&["ПОДКЛЮЧАЕМСЯ".to_string()], &notes[..]].concat(),
+                None => vec![format!("ПОДКЛЮЧАЕМСЯ К {}", self.host)],
+            };
             match self.refused {
                 Some(Refusal::Version) => lines.push("у вас разные версии игры".into()),
                 Some(Refusal::Busy) => lines.push("место занято, пробуем ещё".into()),
-                None if now - self.began > 5.0 => {
+                None if self.notes.is_none() && now - self.began > 5.0 => {
                     lines.push("нет ответа: проверьте адрес и что игра создана".into());
                     lines.push("Windows создателя должна разрешить доступ к сети".into());
                 }

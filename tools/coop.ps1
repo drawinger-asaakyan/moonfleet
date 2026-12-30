@@ -1,4 +1,4 @@
-﻿# Кооператив двумя настоящими копиями игры, около минуты. Три пары сразу: без помех, с задержкой и потерями, с обрывом.
+﻿# Кооператив двумя настоящими копиями игры, около минуты. Четыре пары сразу: через интернет по кодам, без помех, с задержкой и потерями, с обрывом.
 # Окна в это время не трогать. Отчёты и снимки в %TEMP%\moonfleet-coop.
 $env:NO_COLOR = $null
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -7,7 +7,7 @@ if (Test-Path $d) { Remove-Item "$d\*" }
 New-Item -ItemType Directory -Force $d | Out-Null
 $py = (Get-Command python).Source; $exe = "$root\moonfleet.exe"
 $easy = [IO.File]::ReadAllText("$root\config.toml") -replace '(?m)^waves = .*$', 'waves = [[5], [2, 4]]' -replace '(?m)^volume = [\d.]+', 'volume = 0.05'
-$pairs = @(@('clean', 7790, '-'), @('laggy', 7791, 'delay=75,jitter=20,loss=5'), @('cut', 7792, 'delay=25,cut=13-19'))
+$pairs = @(@('net', 'internet', '-'), @('clean', 7790, '-'), @('laggy', 7791, 'delay=75,jitter=20,loss=5'), @('cut', 7792, 'delay=25,cut=13-19'))
 $files = foreach ($p in $pairs) {
     foreach ($role in 'host', 'guest') {
         $f = "$d\$($p[0])-$role"

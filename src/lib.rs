@@ -16,6 +16,7 @@ pub mod input;
 pub mod missile;
 pub mod net;
 pub mod physics;
+pub mod reach;
 pub mod render;
 pub mod save;
 pub mod scenes;
