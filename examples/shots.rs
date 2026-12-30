@@ -1,0 +1,245 @@
+//! Снимки сцен в PPM и замер отрисовки, без терминала: `cargo run --release --example shots -- ПАПКА`.
+use moonfleet::canvas::{octant, Canvas};
+use moonfleet::combat::lead;
+use moonfleet::config::{Config, Pixels, DEFAULT};
+use moonfleet::enemy::Enemy;
+use moonfleet::game::{Game, Stage};
+use moonfleet::input::Key;
+use moonfleet::physics::{Command, Ship};
+use moonfleet::render::Renderer;
+use moonfleet::screen::{Buffer, Screen};
+use moonfleet::ship::Design;
+use moonfleet::story::{self, Talk};
+use moonfleet::vec2::v2;
+use std::io::Write;
+use std::time::Instant;
+
+/// Целится с упреждением в ближайшего врага и стреляет.
+fn autopilot(game: &mut Game) {
+    let target = game.nearest_enemy(game.ship.pos);
+    let Some(at) = target.map(|e| lead(&game.ship, e)) else {
+        game.trigger = false;
+        return;
+    };
+    let cell = (at - game.camera) * (1.0 / game.zoom);
+    let (w, h) = (game.view.0 as f64, game.view.1 as f64);
+    let (x, y) = (w / 2.0 + cell.x, h / 2.0 - cell.y / 2.0);
+    game.trigger = (0.0..w).contains(&x) && (0.0..h).contains(&y);
+    game.aim = (x.clamp(0.0, w - 1.0) as u16, y.clamp(0.0, h - 1.0) as u16);
+}
+
+fn main() {
+    let dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
+    // Второй аргумент live: кадры идут в настоящий терминал, отчёт в файл.
+    // Третий, любой: крупные пиксели.
+    let live = std::env::args().nth(2).is_some_and(|a| a == "live");
+    let view = match crossterm::terminal::size() {
+        Ok((w, h)) if live => (w as usize, h as usize),
+        _ => (150, 45),
+    };
+    let mut report = format!("{}x{} клеток\n", view.0, view.1);
+    for (name, ship, height, thrust, boost, ticks) in [
+        ("light", 0, 40.0, v2(0.0, 0.0), false, 60),
+        ("medium", 1, 60.0, v2(1.0, 0.0), true, 130),
+        ("heavy", 2, 34.0, v2(0.0, 0.0), false, 40),
+        ("fight_light", 0, 80.0, v2(0.0, 0.0), false, 1330),
+        ("fight_medium", 1, 80.0, v2(0.0, 0.0), false, 2700),
+        ("fight_heavy", 2, 80.0, v2(0.0, 0.0), false, 6400),
+        ("crash", 1, 60.0, v2(0.0, -1.0), true, 420),
+    ] {
+        let mut game = Game::new(Config::parse(DEFAULT).expect("config"), view);
+        game.pixels = match std::env::args().nth(3) {
+            Some(_) => Pixels::Half,
+            None => Pixels::Octant,
+        };
+        (0..ship).for_each(|_| game.press(Key::NextShip));
+        if !name.starts_with("fight") {
+            game.press(Key::Training);
+        }
+        game.ship.pos.y = game.terrain.height(game.ship.pos.x) + height;
+        let (mut renderer, mut screen) = (Renderer::default(), Screen::new());
+        let mut frame = Buffer::new(view.0, view.1);
+        let (mut bytes, mut slowest, start) = (0, 0.0f64, Instant::now());
+        let mut spent = [0.0f64; 3];
+        for _ in 0..ticks / 2 {
+            let one = Instant::now();
+            if start.elapsed().as_secs() > 25 {
+                report += "слишком медленно, прервано\n";
+                break;
+            }
+            if name.starts_with("fight") {
+                autopilot(&mut game);
+            }
+            if name.starts_with("fight") && game.time % 3.0 < 0.02 {
+                game.press(Key::Missile);
+            }
+            let mut lap = Instant::now();
+            let mut mark = |slot: &mut f64| {
+                *slot += lap.elapsed().as_secs_f64() * 1000.0;
+                lap = Instant::now();
+            };
+            (0..2).for_each(|_| game.step(Command { thrust, boost }));
+            mark(&mut spent[0]);
+            renderer.draw(&game, &mut frame);
+            mark(&mut spent[1]);
+            let out = screen.diff(&frame).expect("diff");
+            mark(&mut spent[2]);
+            bytes += out.len();
+            if live {
+                let mut terminal = std::io::stdout().lock();
+                terminal
+                    .write_all(out)
+                    .and_then(|()| terminal.flush())
+                    .expect("write");
+            }
+            slowest = slowest.max(one.elapsed().as_secs_f64());
+        }
+        let frames = ticks as f64 / 2.0;
+        if game.wave > 0 {
+            report += &format!(
+                "волна {}, сбито {}, корпус {:.0}%, снарядов {}\n",
+                game.wave,
+                game.kills,
+                game.ship.integrity() * 100.0,
+                game.ship.ammo
+            );
+        }
+        report += &format!(
+            "{name}: физика {:.2}, картинка {:.2}, вывод {:.2}, всего {:.2} мс на кадр, худший {:.2} мс, {:.0} КБ на кадр\n",
+            spent[0] / frames,
+            spent[1] / frames,
+            spent[2] / frames,
+            start.elapsed().as_secs_f64() * 1000.0 / frames,
+            slowest * 1000.0,
+            bytes as f64 / frames / 1024.0
+        );
+        if live {
+            continue;
+        }
+        save(&dir, name, renderer.paint(&game, view));
+    }
+    if !live {
+        roster(&dir);
+        report += &screens(&dir, view);
+    }
+    if live {
+        std::fs::write(format!("{dir}/live.txt"), report).expect("write");
+    } else {
+        print!("{report}");
+    }
+}
+
+/// Экраны целиком, вместе с текстом: клетки в файл, рисует их уже кто-то другой.
+fn screens(dir: &str, view: (usize, usize)) -> String {
+    let mut report = String::new();
+    for (name, view, wave, talk_line) in [
+        ("talk_magos", view, 0, Some(0)),
+        ("talk_iris", view, 0, Some(1)),
+        ("talk_skull", view, 0, Some(2)),
+        ("talk_heretek", view, 2, Some(0)),
+        ("talk_small", (100, 30), 2, Some(0)),
+        ("forge", view, 3, None),
+        ("forge_small", (100, 30), 3, None),
+        ("fight", view, 7, None),
+    ] {
+        let mut game = Game::new(Config::parse(DEFAULT).expect("config"), view);
+        game.pixels = Pixels::Octant;
+        game.begin_campaign();
+        game.wave = wave;
+        game.trophies = 140;
+        if name != "fight" {
+            game.levels = [2, 1, 0, 3, 1, 0, 0, 4];
+        }
+        game.stage = match talk_line {
+            _ if name == "fight" => Stage::Fight,
+            None => Stage::Forge(1),
+            Some(at) => {
+                let mut talk = Talk::new(story::scene(wave, 12));
+                talk.at = at;
+                Stage::Talk(talk)
+            }
+        };
+        let (mut renderer, mut screen) = (Renderer::default(), Screen::new());
+        let mut frame = Buffer::new(view.0, view.1);
+        let frames = if name == "fight" { 900 } else { 240 };
+        let (mut spent, mut bytes) = (0.0, 0);
+        for _ in 0..frames {
+            if name == "fight" {
+                autopilot(&mut game);
+            }
+            (0..2).for_each(|_| game.step(Command::default()));
+            let start = Instant::now();
+            renderer.draw(&game, &mut frame);
+            bytes += screen.diff(&frame).expect("diff").len();
+            spent += start.elapsed().as_secs_f64() * 1000.0;
+        }
+        report += &format!(
+            "{name}: {:.2} мс и {:.0} КБ на кадр\n",
+            spent / frames as f64,
+            bytes as f64 / 1024.0 / frames as f64
+        );
+        let mut out = format!("{} {}\n", frame.w, frame.h);
+        for y in 0..frame.h {
+            for x in 0..frame.w {
+                let c = frame.get(x, y);
+                let bits = (0..=255u8).find(|&b| octant(b) == c.ch);
+                out += &format!(
+                    "{} {} {} {} {} {} {} {}\n",
+                    c.ch as u32,
+                    bits.map_or(-1, |b| b as i32),
+                    c.fg.0,
+                    c.fg.1,
+                    c.fg.2,
+                    c.bg.0,
+                    c.bg.1,
+                    c.bg.2
+                );
+            }
+        }
+        std::fs::write(format!("{dir}/{name}.cells"), out).expect("write");
+    }
+    report
+}
+
+fn save(dir: &str, name: &str, c: &Canvas) {
+    let mut out = format!("P6 {} {} 255\n", c.w, c.h).into_bytes();
+    for i in 0..c.w * c.h {
+        let p = c.get(i % c.w, i / c.w);
+        out.extend([p.0, p.1, p.2]);
+    }
+    std::fs::write(format!("{dir}/{name}.ppm"), out).expect("write");
+}
+
+/// Все враги на одном снимке и каждый корабль игрока на своём.
+fn roster(dir: &str) {
+    let cfg = Config::parse(DEFAULT).expect("config");
+    let new_game = |view| {
+        let mut game = Game::new(cfg.clone(), view);
+        game.pixels = Pixels::Octant;
+        game.press(Key::Training);
+        game
+    };
+    let mut game = new_game((210, 60));
+    game.ship.pos = v2(600.0, 330.0);
+    let (mut x, mut y) = (510.0, 245.0);
+    for (i, e) in cfg.enemies.iter().enumerate() {
+        let design = Design::new(e, &cfg);
+        let half = design.cols as f64 + 6.0;
+        if x + half * 2.0 > 700.0 {
+            (x, y) = (510.0, y - 42.0);
+        }
+        let ship = Ship::new(design, v2(x + half, y), &cfg);
+        x += half * 2.0;
+        game.enemies.push(Enemy::new(ship, i as u64));
+    }
+    game.camera = v2(600.0, 210.0);
+    save(dir, "enemies", Renderer::default().paint(&game, (210, 60)));
+    for i in 0..cfg.ships.len() {
+        let mut game = new_game((70, 24));
+        (0..i).for_each(|_| game.press(Key::NextShip));
+        (0..60).for_each(|_| game.step(Command::default()));
+        game.camera = game.ship.pos;
+        let name = format!("ship{}", i + 1);
+        save(dir, &name, Renderer::default().paint(&game, (70, 24)));
+    }
+}

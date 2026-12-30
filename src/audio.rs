@@ -1,0 +1,477 @@
+//! Звук: всё синтезируется на ходу, файлов нет.
+
+use std::f32::consts::TAU;
+
+pub const RATE: u32 = 44_100;
+const MAX_VOICES: usize = 28;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sound {
+    /// Выстрел, урон снаряда задаёт калибр.
+    Shot(f32),
+    /// Попадание по броне.
+    Hit,
+    /// Взрыв, размер в метрах.
+    Explosion(f32),
+    Launch,
+    /// Сигнал о летящей в игрока ракете.
+    Alarm,
+    /// Удар корпусом, сила 0-1.
+    Crunch(f32),
+    /// Когитатор докладывает.
+    Chime,
+    Victory,
+    Click,
+    /// Слог собеседника, частота голоса.
+    Voice(f32),
+    /// Покупка в кузне.
+    Anvil,
+}
+
+impl Sound {
+    /// Длительность, с.
+    fn length(self) -> f32 {
+        match self {
+            Sound::Shot(d) => 0.12 + d * 0.003,
+            Sound::Hit => 0.25,
+            Sound::Explosion(size) => 0.5 + size * 0.11,
+            Sound::Launch => 1.0,
+            Sound::Alarm => 0.24,
+            Sound::Crunch(_) => 0.8,
+            Sound::Chime => 0.5,
+            Sound::Victory => 1.3,
+            Sound::Click => 0.03,
+            Sound::Voice(_) => 0.05,
+            Sound::Anvil => 0.7,
+        }
+    }
+}
+
+/// Звук с местом в стереопанораме (-1 слева, 1 справа) и громкостью.
+#[derive(Clone, Copy, Debug)]
+pub struct Cue {
+    pub sound: Sound,
+    pub pan: f32,
+    pub gain: f32,
+}
+
+struct Voice {
+    cue: Cue,
+    t: f32,
+    phase: f32,
+    low: f32,
+}
+
+/// Складывает голоса и гул двигателей в один поток.
+pub struct Mixer {
+    voices: Vec<Voice>,
+    seed: u32,
+    volume: f32,
+    engine: f32,
+    engine_goal: f32,
+    boost: f32,
+    rumble: (f32, f32),
+    hum: f32,
+}
+
+impl Mixer {
+    pub fn new(volume: f32) -> Mixer {
+        Mixer {
+            voices: Vec::new(),
+            seed: 0x1234_5678,
+            volume,
+            engine: 0.0,
+            engine_goal: 0.0,
+            boost: 0.0,
+            rumble: (0.0, 0.0),
+            hum: 0.0,
+        }
+    }
+
+    pub fn play(&mut self, cue: Cue) {
+        if cue.gain < 0.02 {
+            return;
+        }
+        if self.voices.len() >= MAX_VOICES {
+            // Самый старый голос уже почти затих.
+            self.voices.remove(0);
+        }
+        self.voices.push(Voice {
+            cue,
+            t: 0.0,
+            phase: 0.0,
+            low: 0.0,
+        });
+    }
+
+    /// Гул двигателей: тяга от 0 до 1.8.
+    pub fn engine(&mut self, level: f32, boost: bool) {
+        self.engine_goal = level;
+        self.boost = if boost { 1.0 } else { 0.0 };
+    }
+
+    /// Заполняет чередующиеся левый и правый отсчёты.
+    pub fn render(&mut self, out: &mut [i16]) {
+        let dt = 1.0 / RATE as f32;
+        for frame in out.as_chunks_mut::<2>().0 {
+            let (mut left, mut right) = (0.0, 0.0);
+            for v in &mut self.voices {
+                let s = v.sample(noise(&mut self.seed), dt) * v.cue.gain;
+                left += s * (1.0 - v.cue.pan).min(1.0);
+                right += s * (1.0 + v.cue.pan).min(1.0);
+            }
+            // Плавно, чтобы тяга не щёлкала.
+            self.engine += (self.engine_goal - self.engine) * dt * 12.0;
+            let cut = 0.012 + 0.03 * self.engine + 0.05 * self.boost;
+            self.rumble.0 += (noise(&mut self.seed) - self.rumble.0) * cut;
+            self.rumble.1 += (self.rumble.0 - self.rumble.1) * cut;
+            self.hum = (self.hum + (38.0 + 14.0 * self.engine) * dt).fract();
+            let engine = self.rumble.1 * 2.6 + (self.hum * TAU).sin() * 0.05;
+            let engine = engine * self.engine.min(1.8);
+            for (slot, s) in frame.iter_mut().zip([left, right]) {
+                // Мягкое ограничение вместо хрипа.
+                *slot = (((s + engine) * self.volume).tanh() * 32_000.0) as i16;
+            }
+        }
+        self.voices.retain(|v| v.t < v.cue.sound.length());
+    }
+}
+
+/// Белый шум от -1 до 1.
+fn noise(seed: &mut u32) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+}
+
+impl Voice {
+    fn tone(&mut self, freq: f32, dt: f32) -> f32 {
+        self.phase = (self.phase + freq * dt).fract();
+        (self.phase * TAU).sin()
+    }
+    /// Меандр: голос старого терминала.
+    fn beep(&mut self, freq: f32, dt: f32) -> f32 {
+        self.tone(freq, dt).signum()
+    }
+    /// Шум, приглушённый фильтром.
+    fn muffled(&mut self, white: f32, cut: f32) -> f32 {
+        self.low += (white - self.low) * cut.clamp(0.0, 1.0);
+        self.low
+    }
+
+    fn sample(&mut self, white: f32, dt: f32) -> f32 {
+        let t = self.t;
+        self.t += dt;
+        let len = self.cue.sound.length();
+        if t >= len {
+            return 0.0;
+        }
+        // Конец всегда сходит в ноль.
+        let end = ((len - t) / 0.02).min(1.0);
+        let fade = |rate: f32| (-t * rate).exp();
+        let out = match self.cue.sound {
+            Sound::Shot(d) => {
+                let big = (d / 90.0).clamp(0.0, 1.0);
+                let crack = self.muffled(white, 0.5 - 0.35 * big) * fade(38.0 - 24.0 * big);
+                let thump = self.tone(150.0 - 80.0 * big - t * 200.0, dt);
+                crack * 0.7 + thump * fade(26.0 - 14.0 * big) * (0.35 + 0.4 * big)
+            }
+            Sound::Hit => {
+                let ring = (t * 1310.0 * TAU).sin() + (t * 2170.0 * TAU).sin() * 0.6;
+                ring * fade(28.0) * 0.16 + white * fade(70.0) * 0.4
+            }
+            Sound::Explosion(size) => {
+                let cut = 0.02 + 0.3 * fade(7.0);
+                let boom = self.tone(30.0 + 50.0 * fade(6.0), dt) * fade(3.5) * 0.55;
+                let rate = 5.5 / (0.5 + size * 0.09);
+                self.muffled(white, cut) * fade(rate) * 1.7 + boom
+            }
+            Sound::Launch => {
+                let rise = (t * 9.0).min(1.0);
+                self.muffled(white, 0.1 + 0.25 * fade(2.0)) * rise * fade(2.6) * 1.2
+            }
+            Sound::Alarm => {
+                let freq = if t < 0.12 { 880.0 } else { 660.0 };
+                self.beep(freq, dt) * 0.13
+            }
+            Sound::Crunch(power) => {
+                // Стон рвущегося металла.
+                let groan = self.tone(95.0 + 40.0 * (t * 31.0).sin() - t * 50.0, dt);
+                let ring = (t * 410.0 * TAU).sin() * (t * 633.0 * TAU).sin();
+                let scrape = white * (0.3 + 0.3 * (t * 90.0).sin().abs());
+                (groan * 0.4 + ring * 0.3 + scrape * 0.4) * fade(5.5) * (0.4 + power * 0.6)
+            }
+            Sound::Chime => {
+                let freq = [330.0, 440.0, 330.0, 220.0][((t / 0.125) as usize).min(3)];
+                self.beep(freq, dt) * 0.1
+            }
+            Sound::Victory => {
+                // Низкий хор: квинта и октава.
+                let base = if t < 0.45 { 110.0 } else { 146.8 };
+                let voice = |f: f32| (t * f * TAU).sin();
+                let choir = voice(base) + voice(base * 1.5) * 0.7 + voice(base * 2.0) * 0.5;
+                choir * (t * 8.0).min(1.0) * ((len - t) * 3.0).min(1.0) * 0.16
+            }
+            Sound::Click => self.beep(1500.0, dt) * 0.08,
+            // Бинарный кант: голос через решётку вокса.
+            Sound::Voice(freq) => self.beep(freq, dt) * (0.6 + 0.4 * (t * 190.0).sin()) * 0.07,
+            Sound::Anvil => {
+                let ring = |f: f32| (t * f * TAU).sin();
+                let steel = ring(1180.0) + ring(1874.0) * 0.6 + ring(2960.0) * 0.35;
+                steel * fade(7.0) * 0.16 + white * fade(90.0) * 0.4
+            }
+        };
+        out * end
+    }
+}
+
+pub use output::Audio;
+
+/// Вывод через winmm: он есть в любой Windows и сам подгоняет формат под звуковую карту.
+#[cfg(windows)]
+mod output {
+    use super::{Cue, Mixer, RATE};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    #[repr(C)]
+    struct Format {
+        tag: u16,
+        channels: u16,
+        rate: u32,
+        bytes_per_second: u32,
+        align: u16,
+        bits: u16,
+        extra: u16,
+    }
+
+    #[repr(C)]
+    struct Header {
+        data: *mut i16,
+        length: u32,
+        recorded: u32,
+        user: usize,
+        flags: u32,
+        loops: u32,
+        next: *mut Header,
+        reserved: usize,
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutOpen(
+            out: *mut isize,
+            device: u32,
+            format: *const Format,
+            callback: usize,
+            instance: usize,
+            flags: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(out: isize, header: *mut Header, size: u32) -> u32;
+        fn waveOutUnprepareHeader(out: isize, header: *mut Header, size: u32) -> u32;
+        fn waveOutWrite(out: isize, header: *mut Header, size: u32) -> u32;
+        fn waveOutReset(out: isize) -> u32;
+        fn waveOutClose(out: isize) -> u32;
+    }
+
+    const DEFAULT_DEVICE: u32 = u32::MAX;
+    const DONE: u32 = 1;
+    /// 4 куска по 20 мс: задержка меньше 0.1 с.
+    const BUFFERS: usize = 4;
+    const SAMPLES: usize = RATE as usize / 50 * 2;
+    const SIZE: u32 = std::mem::size_of::<Header>() as u32;
+
+    pub struct Audio {
+        mixer: Arc<Mutex<Mixer>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Audio {
+        /// None: звуковой карты нет или она занята, игра идёт без звука.
+        pub fn open(volume: f32) -> Option<Audio> {
+            let format = Format {
+                tag: 1,
+                channels: 2,
+                rate: RATE,
+                bytes_per_second: RATE * 4,
+                align: 4,
+                bits: 16,
+                extra: 0,
+            };
+            let mut device = 0isize;
+            // SAFETY: указатели действительны на время вызова, обратного вызова нет.
+            let code = unsafe { waveOutOpen(&mut device, DEFAULT_DEVICE, &format, 0, 0, 0) };
+            if code != 0 {
+                return None;
+            }
+            let mixer = Arc::new(Mutex::new(Mixer::new(volume)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (shared, flag) = (mixer.clone(), stop.clone());
+            let thread = std::thread::spawn(move || pump(device, &shared, &flag));
+            Some(Audio {
+                mixer,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        fn mixer(&self) -> MutexGuard<'_, Mixer> {
+            self.mixer.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+        pub fn play(&self, cue: Cue) {
+            self.mixer().play(cue);
+        }
+        pub fn engine(&self, level: f32, boost: bool) {
+            self.mixer().engine(level, boost);
+        }
+    }
+
+    impl Drop for Audio {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Подливает звук в освободившиеся куски, пока не попросят остановиться.
+    fn pump(device: isize, mixer: &Mutex<Mixer>, stop: &AtomicBool) {
+        let mut data = vec![[0i16; SAMPLES]; BUFFERS];
+        let mut headers: Vec<Header> = data
+            .iter_mut()
+            .map(|d| Header {
+                data: d.as_mut_ptr(),
+                length: (SAMPLES * 2) as u32,
+                recorded: 0,
+                user: 0,
+                flags: 0,
+                loops: 0,
+                next: std::ptr::null_mut(),
+                reserved: 0,
+            })
+            .collect();
+        // Дальше к памяти обращаемся только через этот указатель: флаги меняет драйвер.
+        let first = headers.as_mut_ptr();
+        let mut queued = [false; BUFFERS];
+        // SAFETY: `data` и `headers` не двигаются и живут до waveOutReset ниже, после
+        // которого драйвер их не трогает. Кусок пишем, только пока он не в очереди.
+        unsafe {
+            for i in 0..BUFFERS {
+                waveOutPrepareHeader(device, first.add(i), SIZE);
+            }
+            while !stop.load(Ordering::Relaxed) {
+                for (i, busy) in queued.iter_mut().enumerate() {
+                    let header = first.add(i);
+                    let flags = std::ptr::read_volatile(std::ptr::addr_of!((*header).flags));
+                    if *busy && flags & DONE == 0 {
+                        continue;
+                    }
+                    let samples = std::slice::from_raw_parts_mut((*header).data, SAMPLES);
+                    mixer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .render(samples);
+                    *busy = waveOutWrite(device, header, SIZE) == 0;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            waveOutReset(device);
+            for i in 0..BUFFERS {
+                waveOutUnprepareHeader(device, first.add(i), SIZE);
+            }
+            waveOutClose(device);
+        }
+    }
+}
+
+/// Вне Windows игра пока беззвучна.
+#[cfg(not(windows))]
+mod output {
+    use super::Cue;
+
+    pub struct Audio;
+
+    impl Audio {
+        pub fn open(_volume: f32) -> Option<Audio> {
+            None
+        }
+        pub fn play(&self, _cue: Cue) {}
+        pub fn engine(&self, _level: f32, _boost: bool) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Sound; 13] = [
+        Sound::Shot(12.0),
+        Sound::Shot(90.0),
+        Sound::Hit,
+        Sound::Explosion(3.0),
+        Sound::Explosion(12.0),
+        Sound::Launch,
+        Sound::Alarm,
+        Sound::Crunch(1.0),
+        Sound::Chime,
+        Sound::Victory,
+        Sound::Click,
+        Sound::Voice(140.0),
+        Sound::Anvil,
+    ];
+
+    fn loudness(out: &[i16]) -> f64 {
+        let sum: f64 = out.iter().map(|&s| (s as f64).powi(2)).sum();
+        (sum / out.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn every_sound_is_heard_and_ends() {
+        for sound in ALL {
+            let mut m = Mixer::new(0.6);
+            m.play(Cue {
+                sound,
+                pan: 0.0,
+                gain: 1.0,
+            });
+            let mut out = vec![0; RATE as usize * 6];
+            m.render(&mut out);
+            assert!(loudness(&out[..2000]) > 60.0, "{sound:?} не слышно");
+            assert!(m.voices.is_empty() && loudness(&out[RATE as usize * 5..]) < 1.0);
+        }
+    }
+
+    #[test]
+    fn pan_and_engine_work_and_crowd_does_not_clip() {
+        let mut m = Mixer::new(0.6);
+        m.play(Cue {
+            sound: Sound::Explosion(5.0),
+            pan: 1.0,
+            gain: 1.0,
+        });
+        let mut out = vec![0; 8000];
+        m.render(&mut out);
+        let side = |k: usize| out.iter().skip(k).step_by(2).copied().collect::<Vec<_>>();
+        assert!(loudness(&side(0)) < 1.0 && loudness(&side(1)) > 500.0);
+
+        let mut m = Mixer::new(0.6);
+        m.engine(1.0, false);
+        m.render(&mut vec![0; RATE as usize]);
+        let mut out = vec![0; RATE as usize];
+        m.render(&mut out);
+        assert!(loudness(&out) > 100.0, "{}", loudness(&out));
+
+        for _ in 0..200 {
+            m.play(Cue {
+                sound: Sound::Explosion(9.0),
+                pan: 0.0,
+                gain: 1.0,
+            });
+        }
+        assert!(m.voices.len() <= MAX_VOICES);
+    }
+}

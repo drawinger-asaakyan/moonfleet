@@ -1,0 +1,432 @@
+# Настройки moonfleet. Метры, секунды, тонны, градусы.
+# Файл ищется рядом с игрой, затем в текущей папке. Без него берутся эти же значения.
+
+[world]
+gravity = 6.0          # м/с², тянет вниз
+arena_width = 1200.0
+arena_height = 400.0
+exit_seconds = 5.0     # отсчёт за краем арены
+land_speed = 5.0       # медленнее: посадка
+crash_speed = 15.0     # быстрее: крушение, между ними отскок и повреждения
+
+[flight]
+velocity_gain = 1.5    # как резко компьютер добивается заданной скорости, 1/с
+max_lean = 15.0        # наибольший крен при разгоне
+attitude_rate = 3.0    # скорость выравнивания, рад/с
+gyro_accel = 0.04      # помощь маховиков, рад/с²
+gimbal = 75.0          # отклонение сопла от вертикали в каждую сторону
+gimbal_rate = 360.0    # скорость поворота сопла, градусов/с
+boost_thrust = 1.8
+boost_speed = 1.6
+heat_time = 6.0        # секунд форсажа до перегрева
+cool_time = 8.0        # секунд от 100% до 0%
+heat_unlock = 0.4      # ниже этого нагрева форсаж снова доступен
+exhaust_velocity = 8000.0  # больше: экономичнее
+
+[view]
+zoom = 1.0             # метров в одной клетке терминала по ширине; меньше: крупнее. В игре: колесо мыши, + и -
+pixels = "auto"        # мелкость пикселей: auto, octant (2x4 в клетке), quadrant (2x2), half (1x2). В игре: G
+
+[battle]
+# Номера кораблей из [[enemies]] для каждой волны. После последней всё идёт сначала, каждый круг добавляет по три врага.
+#   1 Оса  2 Шершень  3 Цитадель  4 Гнус  5 Фанатик  6 Гарпия  7 Коршун  8 Скорпион  9 Улей  10 Левиафан
+waves = [[1], [1, 4, 4], [5, 5, 1], [2], [6, 4], [7, 1], [3], [8, 1], [5, 5, 5, 6], [9], [3, 7], [10]]
+pause = 5.0            # секунд между волнами, за это время корабль чинят и заряжают
+enemy_error = 0.11     # промах врагов, радиан; больше: легче
+missile_damage = 110.0 # в центре взрыва, к краю слабее
+
+[sound]
+volume = 0.6           # 0: тишина. В игре: M
+
+# Рисунок корабля: одна буква = клетка 2 x 4 м.
+#   # корпус   @ мостик   O бак   = орудие   V маршевый двигатель   ^ верхний движок (толкает вниз)
+# Слитные VV считаются одним двигателем. Масса и инерция считаются по рисунку.
+# armor: множитель прочности. gun: урон снаряда, секунд между выстрелами ствола, скорость снаряда м/с, запас.
+# missiles: запас ракет.
+# Необязательно: about (строка о корабле), paint (цвет полос), pellets и spread у gun (дробь и разброс в градусах), ram.
+
+[[ships]]
+name = "Лёгкий «Стриж»"
+about = "Лёгкий и скорострельный"
+mass = 200.0
+thrust_to_weight = 2.5
+side_accel = 14.0
+max_speed = 60.0
+spool = 0.15           # секунд до полной тяги
+fuel_fraction = 0.25   # доля топлива в полной массе
+armor = 1.0
+gun = { damage = 12.0, reload = 0.16, speed = 170.0, ammo = 600 }
+missiles = 4
+art = [
+  "   ^#@@#^   ",
+  " =##OOOO##= ",
+  "=##########=",
+  " V  V  V  V ",
+]
+
+[[ships]]
+name = "Средний «Беркут»"
+about = "Ни в чём не слаб"
+mass = 800.0
+thrust_to_weight = 1.8
+side_accel = 8.0
+max_speed = 40.0
+spool = 0.25
+fuel_fraction = 0.25
+armor = 1.6
+gun = { damage = 42.0, reload = 0.35, speed = 160.0, ammo = 260 }
+missiles = 8
+art = [
+  "        @@@@        ",
+  "    ^##########^    ",
+  "  ==###OOOOOO###==  ",
+  " ####OOOOOOOOOO#### ",
+  "   ##############   ",
+  "   VV  VV  VV  VV   ",
+]
+
+[[ships]]
+name = "Тяжёлый «Монолит»"
+about = "Медленная крепость"
+mass = 2500.0
+thrust_to_weight = 1.3
+side_accel = 4.0
+max_speed = 25.0
+spool = 0.4
+fuel_fraction = 0.25
+armor = 2.4
+gun = { damage = 90.0, reload = 0.9, speed = 150.0, ammo = 240 }
+missiles = 12
+art = [
+  "             @@@@             ",
+  "         ==##@@@@##==         ",
+  "    ^####################^    ",
+  "  ==####OOOOOOOOOOOOOO####==  ",
+  " ######OOOOOOOOOOOOOOOO###### ",
+  "==####OOOOOOOOOOOOOOOOOO####==",
+  "  ##########################  ",
+  "    ###    ########    ###    ",
+  "    VVV    VVV  VVV    VVV    ",
+]
+
+[[ships]]
+name = "Перехватчик «Игла»"
+about = "Самый быстрый и самый хрупкий"
+mass = 90.0
+thrust_to_weight = 3.2
+side_accel = 18.0
+max_speed = 80.0
+spool = 0.1
+fuel_fraction = 0.25
+armor = 1.0
+gun = { damage = 14.0, reload = 0.1, speed = 210.0, ammo = 900 }
+missiles = 2
+paint = [112, 224, 240]
+art = [
+  "    @    ",
+  "  ^#@#^  ",
+  " =##O##= ",
+  " ##OOO## ",
+  "  V V V  ",
+]
+
+[[ships]]
+name = "Штурмовик «Таран»"
+about = "Дробовики и удар корпусом"
+mass = 900.0
+thrust_to_weight = 2.4
+side_accel = 12.0
+max_speed = 55.0
+spool = 0.2
+fuel_fraction = 0.25
+armor = 2.6
+gun = { damage = 16.0, reload = 0.9, speed = 150.0, ammo = 160, pellets = 7, spread = 4.0 }
+missiles = 2
+paint = [232, 62, 48]
+ram = 4.0              # во столько раз сильнее бьёт корпусом и слабее страдает сам
+art = [
+  "      @@@@      ",
+  "  ^##########^  ",
+  "=####OOOOOO####=",
+  "################",
+  " ####OOOOOO#### ",
+  "  VV  VVVV  VV  ",
+]
+
+[[ships]]
+name = "Ракетоносец «Зарница»"
+about = "Двадцать ракет, слабые пушки"
+mass = 600.0
+thrust_to_weight = 2.0
+side_accel = 9.0
+max_speed = 45.0
+spool = 0.25
+fuel_fraction = 0.25
+armor = 1.4
+gun = { damage = 14.0, reload = 0.25, speed = 160.0, ammo = 400 }
+missiles = 20
+paint = [60, 100, 240]
+art = [
+  "       @@       ",
+  " ^####@@@@####^ ",
+  "=##OO##OO##OO##=",
+  " ############## ",
+  "  VV   VV   VV  ",
+]
+
+[[ships]]
+name = "Канонерка «Гром»"
+about = "Две пушки, каждый выстрел решает"
+mass = 1600.0
+thrust_to_weight = 1.6
+side_accel = 6.0
+max_speed = 32.0
+spool = 0.35
+fuel_fraction = 0.25
+armor = 2.0
+gun = { damage = 260.0, reload = 1.5, speed = 230.0, ammo = 90 }
+missiles = 4
+paint = [110, 134, 84]
+art = [
+  "           @@@@           ",
+  "   ^##################^   ",
+  "===#####OOOOOOOOOO#####===",
+  "  ####OOOOOOOOOOOOOO####  ",
+  "   ####################   ",
+  "    VVV   VV  VV   VVV    ",
+]
+
+# Враги описываются так же. Снаряды у них не кончаются, ракеты кончаются.
+# Только для врагов:
+#   tactic: "duel" держит дистанцию и стреляет, "ram" таранит, "sniper" целится лучом, "bomber" бомбит сверху.
+#   range: на каком расстоянии держится, м. missile_pause: примерно столько секунд между пусками ракет.
+#   warhead: взрыв при гибели или ударе о корабль. hangar: какого врага выпускает, сколько и как часто.
+#   bounty: трофеи за победу, их тратят в кузне. shield и servitors (щит и ремонт в бою) годятся всем кораблям.
+
+[[enemies]]
+name = "Оса"
+bounty = 40
+about = "Лёгкий истребитель"
+mass = 120.0
+thrust_to_weight = 2.2
+side_accel = 11.0
+max_speed = 45.0
+spool = 0.2
+fuel_fraction = 0.25
+armor = 1.5
+gun = { damage = 11.0, reload = 0.3, speed = 130.0, ammo = 1 }
+missiles = 0
+art = [
+  "  ^@@^  ",
+  "=##OO##=",
+  "  V  V  ",
+]
+
+[[enemies]]
+name = "Шершень"
+bounty = 90
+about = "Средний корабль с ракетами"
+mass = 500.0
+thrust_to_weight = 1.8
+side_accel = 8.0
+max_speed = 35.0
+spool = 0.3
+fuel_fraction = 0.25
+armor = 2.4
+gun = { damage = 26.0, reload = 0.7, speed = 130.0, ammo = 1 }
+missiles = 2
+art = [
+  "      @@      ",
+  " =^##OOOO##^= ",
+  "=###OOOOOO###=",
+  "  VV      VV  ",
+]
+
+[[enemies]]
+name = "Цитадель"
+bounty = 160
+about = "Тяжёлый, толстая броня"
+mass = 1800.0
+thrust_to_weight = 1.5
+side_accel = 5.0
+max_speed = 25.0
+spool = 0.4
+fuel_fraction = 0.25
+armor = 3.2
+gun = { damage = 36.0, reload = 1.1, speed = 125.0, ammo = 1 }
+missiles = 4
+art = [
+  "         @@@@         ",
+  "    =^##########^=    ",
+  "  ==####OOOOOO####==  ",
+  "=#####OOOOOOOOOO#####=",
+  "   ################   ",
+  "   VVV    VV    VVV   ",
+]
+
+[[enemies]]
+name = "Гнус"
+bounty = 12
+about = "Слабый дрон, но их много"
+mass = 30.0
+thrust_to_weight = 2.6
+side_accel = 14.0
+max_speed = 55.0
+spool = 0.1
+fuel_fraction = 0.25
+armor = 0.8
+gun = { damage = 6.0, reload = 0.4, speed = 120.0, ammo = 1 }
+missiles = 0
+range = 55.0
+art = [
+  " =@= ",
+  " #O# ",
+  " V V ",
+]
+
+[[enemies]]
+name = "Фанатик"
+bounty = 20
+about = "Идёт на таран и взрывается"
+mass = 110.0
+thrust_to_weight = 2.8
+side_accel = 16.0
+max_speed = 58.0
+spool = 0.15
+fuel_fraction = 0.25
+armor = 1.2
+gun = { damage = 1.0, reload = 1.0, speed = 100.0, ammo = 1 }
+missiles = 0
+paint = [255, 134, 40]
+tactic = "ram"
+warhead = 95.0
+art = [
+  "  ^@@^  ",
+  " ##OO## ",
+  "##OOOO##",
+  "V V  V V",
+]
+
+[[enemies]]
+name = "Гарпия"
+bounty = 60
+about = "Снайпер, уходи с луча"
+mass = 260.0
+thrust_to_weight = 2.0
+side_accel = 9.0
+max_speed = 38.0
+spool = 0.2
+fuel_fraction = 0.25
+armor = 1.6
+gun = { damage = 80.0, reload = 1.5, speed = 300.0, ammo = 1 }
+missiles = 0
+paint = [172, 165, 152]
+tactic = "sniper"
+range = 110.0
+art = [
+  "    @@    ",
+  " ^#@@@@#^ ",
+  "==##OO##==",
+  "  #OOOO#  ",
+  "  V    V  ",
+]
+
+[[enemies]]
+name = "Коршун"
+bounty = 80
+about = "Бомбит сверху"
+mass = 400.0
+thrust_to_weight = 2.2
+side_accel = 11.0
+max_speed = 45.0
+spool = 0.2
+fuel_fraction = 0.25
+armor = 2.0
+gun = { damage = 48.0, reload = 0.6, speed = 45.0, ammo = 1 }
+missiles = 0
+paint = [226, 178, 58]
+tactic = "bomber"
+art = [
+  "      @@      ",
+  "^####OOOO####^",
+  " =##OOOOOO##= ",
+  "  VV  ##  VV  ",
+]
+
+[[enemies]]
+name = "Скорпион"
+bounty = 120
+about = "Сбивай его ракеты"
+mass = 650.0
+thrust_to_weight = 1.8
+side_accel = 7.0
+max_speed = 32.0
+spool = 0.3
+fuel_fraction = 0.25
+armor = 2.0
+gun = { damage = 14.0, reload = 0.7, speed = 130.0, ammo = 1 }
+missiles = 10
+paint = [60, 100, 240]
+range = 120.0
+missile_pause = 5.5
+art = [
+  "     @@@@     ",
+  "  ^########^  ",
+  "=###OOOOOO###=",
+  " ##OOOOOOOO## ",
+  "  VV  VV  VV  ",
+]
+
+[[enemies]]
+name = "Улей"
+bounty = 150
+about = "Матка с дронами"
+mass = 2200.0
+thrust_to_weight = 1.5
+side_accel = 4.5
+max_speed = 18.0
+spool = 0.4
+fuel_fraction = 0.25
+armor = 2.4
+gun = { damage = 20.0, reload = 0.9, speed = 130.0, ammo = 1 }
+missiles = 0
+paint = [44, 120, 60]
+range = 130.0
+hangar = { enemy = 4, count = 8, pause = 6.0 }
+art = [
+  "           @@           ",
+  "  ^##################^  ",
+  "=#######OOOOOOOO#######=",
+  " ######   ####   ###### ",
+  " ######   ####   ###### ",
+  "  VVVV    VVVV    VVVV  ",
+]
+
+[[enemies]]
+name = "Левиафан"
+bounty = 300
+about = "Флагман, жги топливные баки"
+mass = 6000.0
+thrust_to_weight = 2.0 # запас: без двух двигателей ещё держится
+side_accel = 3.5
+max_speed = 16.0
+spool = 0.5
+fuel_fraction = 0.25
+armor = 2.2
+gun = { damage = 20.0, reload = 1.6, speed = 130.0, ammo = 1 }
+missiles = 6
+paint = [170, 40, 24]
+range = 80.0
+missile_pause = 12.0
+hangar = { enemy = 4, count = 3, pause = 18.0 }
+art = [
+  "                  @@@@                  ",
+  "             ==##@@@@@@##==             ",
+  "       ^########################^       ",
+  "    ==####OOOOOOOOOOOOOOOOOOOO####==    ",
+  "  ######OOOOOOOOOOOOOOOOOOOOOOOO######  ",
+  "==######OOOOOOOOOOOOOOOOOOOOOOOO######==",
+  "  ####################################  ",
+  "    ####      ####    ####      ####    ",
+  "    VVVV      VVVV    VVVV      VVVV    ",
+]
