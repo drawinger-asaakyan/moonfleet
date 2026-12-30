@@ -262,6 +262,18 @@ impl Game {
         }
     }
 
+    /// Второй игрок берёт настройки боя у создателя, а масштаб, пиксели и громкость свои.
+    pub(crate) fn adopt(&mut self, mut cfg: Config) {
+        (cfg.view, cfg.sound) = (self.cfg.view.clone(), self.cfg.sound.clone());
+        self.cfg = cfg;
+        self.epoch += 1;
+        (self.index, self.levels) = (0, Levels::default());
+        self.mate = None;
+        self.acts.clear();
+        self.restart();
+        self.enter(Stage::Fight);
+    }
+
     pub(crate) fn enter(&mut self, stage: Stage) {
         self.clear_votes();
         self.stage = stage;

@@ -22,6 +22,7 @@ pub mod scenes;
 pub mod screen;
 pub mod ship;
 pub mod sprite;
+pub mod state;
 pub mod story;
 pub mod terrain;
 pub mod ui;
