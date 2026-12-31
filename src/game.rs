@@ -583,7 +583,7 @@ impl Game {
                 self.begin_campaign()
             }
             Key::Fps => self.fps = self.fps.xor(Some(0.0)),
-            Key::Fire | Key::Confirm | Key::NewGame | Key::Abort => {}
+            Key::Fire | Key::Confirm | Key::NewGame | Key::Abort | Key::Menu => {}
             Key::Up | Key::Down | Key::Left | Key::Right | Key::Boost => {}
         }
     }

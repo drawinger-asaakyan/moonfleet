@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const DEFAULT: &str = include_str!("../config.toml");
@@ -64,7 +64,7 @@ impl Default for ViewConfig {
 }
 
 /// Сколько пикселей рисовать в одной клетке терминала.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Pixels {
     #[default]
@@ -203,12 +203,27 @@ pub struct Battle {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SoundConfig {
+    /// Громкость эффектов.
     pub volume: f64,
+    /// Громкость музыки.
+    pub music: f64,
+    /// Какие дорожки где играют: части имён файлов из папки `music`.
+    pub menu: Vec<String>,
+    pub forge: Vec<String>,
+    pub battle: Vec<String>,
+    pub boss: Vec<String>,
 }
 
 impl Default for SoundConfig {
     fn default() -> Self {
-        SoundConfig { volume: 0.6 }
+        SoundConfig {
+            volume: 0.6,
+            music: 0.6,
+            menu: Vec::new(),
+            forge: Vec::new(),
+            battle: Vec::new(),
+            boss: Vec::new(),
+        }
     }
 }
 
@@ -337,6 +352,9 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&self.sound.volume) {
             return Err("sound.volume должно быть от 0 до 1".into());
+        }
+        if !(0.0..=1.0).contains(&self.sound.music) {
+            return Err("sound.music должно быть от 0 до 1".into());
         }
         let error = self.battle.enemy_error;
         if !error.is_finite() || error < 0.0 {

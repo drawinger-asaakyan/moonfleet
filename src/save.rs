@@ -3,8 +3,10 @@
 use crate::forge::{Levels, MAX_LEVEL};
 use crate::story::{Looks, LOOKS};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const VERSION: u32 = 1;
 
@@ -126,6 +128,90 @@ impl CoopSave {
     }
 }
 
+/// Сколько одиночных кампаний хранится сразу.
+pub const SLOTS: usize = 3;
+
+/// Что лежит в ячейке.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slot {
+    Empty,
+    /// `at`: когда записана.
+    Ready {
+        save: Save,
+        at: SystemTime,
+    },
+    Broken,
+}
+
+impl fmt::Display for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Slot::Empty => f.write_str("пусто"),
+            Slot::Broken => f.write_str("файл испорчен"),
+            Slot::Ready { save, at } => {
+                // Тип корабля в строку не влезает, хватит имени.
+                let ship = save
+                    .ship
+                    .find('«')
+                    .map_or(&save.ship[..], |i| &save.ship[i..]);
+                let ago = at.elapsed().unwrap_or_default().as_secs() / 60;
+                write!(
+                    f,
+                    "волна {} · {ship} · трофеев {} · ",
+                    save.wave + 1,
+                    save.trophies
+                )?;
+                match ago {
+                    0 => f.write_str("только что"),
+                    1..60 => write!(f, "{ago} мин назад"),
+                    60..1440 => write!(f, "{} ч назад", ago / 60),
+                    _ => write!(f, "{} дн назад", ago / 1440),
+                }
+            }
+        }
+    }
+}
+
+/// Смотрит в файл, ничего в нём не трогая.
+pub fn peek(path: &Path) -> Slot {
+    let Ok(bytes) = std::fs::read(path) else {
+        return match path.exists() {
+            true => Slot::Broken,
+            false => Slot::Empty,
+        };
+    };
+    let at = std::fs::metadata(path).and_then(|m| m.modified());
+    match Save::parse(&String::from_utf8_lossy(&bytes)) {
+        Ok(save) => Slot::Ready {
+            save,
+            at: at.unwrap_or(SystemTime::UNIX_EPOCH),
+        },
+        Err(_) => Slot::Broken,
+    }
+}
+
+/// Освобождает ячейку: прежняя кампания остаётся рядом под именем `*.old-НОМЕР.toml`.
+pub fn set_aside(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let free = (1..)
+        .map(|n| path.with_extension(format!("old-{n}.toml")))
+        .find(|p| !p.exists());
+    std::fs::rename(path, free.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+/// Файл ячейки. Первая называется как раньше, когда ячеек не было.
+pub fn slot_path(config: Option<&Path>, slot: usize) -> Option<PathBuf> {
+    let first = path(config)?;
+    if slot == 0 {
+        return Some(first);
+    }
+    let name = first.file_name()?.to_string_lossy().into_owned();
+    let name = name.replace("save.toml", &format!("save-{}.toml", slot + 1));
+    Some(first.with_file_name(name))
+}
+
 /// Файл рядом с игрой, а для своего файла настроек рядом с ним: это другая кампания.
 pub fn path(config: Option<&Path>) -> Option<PathBuf> {
     match config {
@@ -189,6 +275,35 @@ pub fn store_coop(path: &Path, save: &CoopSave) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_are_separate_files_and_nothing_is_lost() {
+        let dir = std::env::temp_dir().join(format!("moonfleet-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("my.toml");
+        let [a, b] = [0, 1].map(|i| slot_path(Some(&config), i).unwrap());
+        assert_eq!(a, dir.join("my.save.toml"));
+        assert_eq!(b, dir.join("my.save-2.toml"));
+        assert_eq!(peek(&a), Slot::Empty);
+        let save = |wave| Save::new("Лёгкий «Стриж»", (wave, 0, 7), Default::default(), true);
+        for wave in [3, 4] {
+            store(&a, &save(wave)).unwrap();
+            let text = peek(&a).to_string();
+            let wanted = format!("волна {} · «Стриж» · трофеев 7 · только что", wave + 1);
+            assert_eq!(text, wanted);
+            set_aside(&a).unwrap();
+            assert_eq!(peek(&a), Slot::Empty);
+        }
+        set_aside(&a).unwrap();
+        for (n, wave) in [(1, 3), (2, 4)] {
+            let old = dir.join(format!("my.save.old-{n}.toml"));
+            assert_eq!(load(&old), Ok(Some(save(wave))));
+        }
+        std::fs::write(&b, "мусор").unwrap();
+        assert_eq!(peek(&b), Slot::Broken);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "мусор");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn file_survives_and_broken_one_is_kept_aside() {

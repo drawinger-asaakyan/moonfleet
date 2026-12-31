@@ -3,3 +3,8 @@ target/
 *.broken.toml
 moonfleet.exe
 coop-address.txt
+*save-?.toml
+*.old-*.toml
+*settings.toml
+# Чужая музыка: у каждого своя
+music/

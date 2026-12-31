@@ -1,23 +1,29 @@
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    MouseButton, MouseEventKind,
+    KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
-use moonfleet::audio::Audio;
+use moonfleet::audio::{Audio, Cue, Sound};
+use moonfleet::clipboard;
 use moonfleet::config::{Config, Pixels};
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::{shift_down, Input, Key};
+use moonfleet::menu::{Code, Menu, Order, Page};
+use moonfleet::music::{Mood, Music};
 use moonfleet::net;
-use moonfleet::physics::Clock;
+use moonfleet::physics::{Clock, Command, DT};
 use moonfleet::reach::{self, Door, Invite};
 use moonfleet::render::Renderer;
-use moonfleet::save;
+use moonfleet::save::{self, Slot, SLOTS};
 use moonfleet::screen::{Buffer, Printer};
+use moonfleet::settings::{self, Settings};
+use moonfleet::title::{self, Title};
 use moonfleet::wire::{self, Session, Trouble};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// Заставка когитатора, любая клавиша её пропускает.
@@ -63,7 +69,7 @@ struct Args {
 }
 
 const USAGE: &str = "Запуск:
-  moonfleet                одиночная кампания
+  moonfleet                главное меню
   moonfleet --host         создать игру на двоих
   moonfleet --join АДРЕС   подключиться к созданной игре
   moonfleet --host --internet, moonfleet --join --internet
@@ -120,22 +126,17 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn start(args: Args) -> Result<(), String> {
-    let solo = matches!(args.mode, Mode::Solo);
-    let save = if solo {
-        save::path(args.config.as_deref())
-    } else {
-        save::coop_path(args.config.as_deref())
-    };
-    let (cfg, text) = Config::load_text(args.config)?;
+    let (cfg, text) = Config::load_text(args.config.clone())?;
     let session = match args.mode {
         Mode::Solo => None,
         Mode::Host(port) => Some(
-            Session::host(port, text, args.trouble)
+            Session::host(port, text.clone(), args.trouble)
                 .map_err(|e| format!("порт {port} не открылся, игра уже создана? {e}"))?,
         ),
         Mode::Internet { host } => {
             let (door, mate) = swap_codes(host, args.port)?;
-            Some(Session::meet(door, mate, text, args.trouble).map_err(|e| e.to_string())?)
+            let session = Session::meet(door, mate, text.clone(), args.trouble);
+            Some(session.map_err(|e| e.to_string())?)
         }
         Mode::Join(address) => {
             let address = wire::address(&match address {
@@ -145,7 +146,29 @@ fn start(args: Args) -> Result<(), String> {
             Some(Session::join(address, args.trouble).map_err(|e| e.to_string())?)
         }
     };
-    run(cfg, save, session).map_err(|e| e.to_string())
+    let build = |view| {
+        let mut app = App::new(cfg, text, args.config, (args.port, args.trouble), view);
+        match session {
+            Some(session) => app.play_coop(session),
+            None => {
+                app.game.boot = BOOT_SECONDS;
+                app.open_menu();
+            }
+        }
+        app
+    };
+    run(build).map_err(|e| e.to_string())
+}
+
+/// Подходят ли коды друг другу.
+fn fits(me: &Invite, mate: &Invite) -> Result<(), String> {
+    if mate == me {
+        Err("Это ваш код, а нужен код напарника.".into())
+    } else if mate.host == me.host {
+        Err("Вы оба выбрали одно и то же: один создаёт игру, другой подключается.".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Показывает свой код и ждёт код напарника.
@@ -177,10 +200,8 @@ fn swap_codes(host: bool, port: u16) -> Result<(Door, Invite), String> {
             }
             continue;
         };
-        if mate == door.me {
-            println!("Это ваш код, а нужен код напарника.");
-        } else if mate.host == host {
-            println!("Вы оба выбрали одно и то же: один создаёт игру, другой подключается.");
+        if let Err(why) = fits(&door.me, &mate) {
+            println!("{why}");
         } else {
             if mate.strict && door.me.strict {
                 println!("У обоих строгие роутеры, скорее всего не соединится. Пробую...");
@@ -191,13 +212,29 @@ fn swap_codes(host: bool, port: u16) -> Result<(Door, Invite), String> {
     }
 }
 
+fn address_file() -> Option<PathBuf> {
+    Some(
+        std::env::current_exe()
+            .ok()?
+            .with_file_name("coop-address.txt"),
+    )
+}
+
+fn last_address() -> String {
+    let text = address_file().and_then(|f| std::fs::read_to_string(f).ok());
+    text.unwrap_or_default().trim().to_string()
+}
+
+fn remember_address(address: &str) {
+    if let Some(file) = address_file() {
+        // Не запомнился: спросим в следующий раз.
+        let _ = std::fs::write(file, address);
+    }
+}
+
 /// Спрашивает адрес создателя и помнит последний.
 fn ask_address() -> Result<String, String> {
-    let file = std::env::current_exe()
-        .map(|p| p.with_file_name("coop-address.txt"))
-        .map_err(|e| e.to_string())?;
-    let last = std::fs::read_to_string(&file).unwrap_or_default();
-    let last = last.trim();
+    let last = last_address();
     print!("Адрес создателя игры");
     if !last.is_empty() {
         print!(" (Enter: {last})");
@@ -210,11 +247,10 @@ fn ask_address() -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let line = line.trim();
     if line.is_empty() {
-        return Ok(last.to_string());
+        return Ok(last);
     }
     wire::address(line)?;
-    // Не запомнился: спросим в следующий раз.
-    let _ = std::fs::write(&file, line);
+    remember_address(line);
     Ok(line.to_string())
 }
 
@@ -269,7 +305,552 @@ fn enable_releases() -> bool {
     execute!(io::stdout(), event::PushKeyboardEnhancementFlags(flags)).is_ok()
 }
 
-fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) -> io::Result<()> {
+/// Игра вместе с меню вокруг неё.
+struct App {
+    cfg: Config,
+    /// Текст `config.toml`: его получает второй игрок.
+    text: String,
+    config: Option<PathBuf>,
+    port: u16,
+    trouble: Trouble,
+    settings: Settings,
+    /// Что выбрать, когда пиксели «сами».
+    fitting: Pixels,
+    audio: Option<Audio>,
+    music: Option<Music>,
+    game: Game,
+    /// Идёт игра, а не картинка главного меню.
+    playing: bool,
+    menu: Option<Menu>,
+    slot: Option<usize>,
+    keeper: Option<Keeper>,
+    session: Option<Session>,
+    /// Узнаём свой внешний адрес.
+    opening: Option<Receiver<Result<Door, String>>>,
+    door: Option<(Door, reach::Keeper)>,
+    /// Меню поставило общую паузу и само её снимет.
+    held: bool,
+    /// Пауза ещё в пути от создателя: снять, когда придёт.
+    release: Option<Instant>,
+    /// Идёт ли бой, стоит ли игра из-за связи и с какого мига это так.
+    screen: (bool, bool),
+    scene: Instant,
+}
+
+/// Вдвоём разговор пропускают оба, и запоздалый Esc приходит уже в бою или в миг заминки связи:
+/// меню он не открывает.
+const CALM: Duration = Duration::from_secs(1);
+/// Дольше общую паузу из сети не ждём.
+const PAUSE_TRAVEL: Duration = Duration::from_secs(2);
+
+impl App {
+    fn new(
+        cfg: Config,
+        text: String,
+        config: Option<PathBuf>,
+        (port, trouble): (u16, Trouble),
+        view: (usize, usize),
+    ) -> App {
+        let file = settings::path(config.as_deref());
+        let settings = match file {
+            Some(file) => Settings::load(&file, &cfg),
+            None => Settings::new(&cfg),
+        };
+        let audio = Audio::open(0.0);
+        let music = audio.as_ref().and_then(|a| {
+            let music = Music::start(&cfg.sound)?;
+            a.connect(music.ring.clone());
+            Some(music)
+        });
+        let mut app = App {
+            game: Game::new(cfg.clone(), view),
+            cfg,
+            text,
+            config,
+            port,
+            trouble,
+            settings,
+            fitting: detect_pixels(),
+            audio,
+            music,
+            playing: false,
+            menu: None,
+            slot: None,
+            keeper: None,
+            session: None,
+            opening: None,
+            door: None,
+            held: false,
+            release: None,
+            screen: (false, false),
+            scene: Instant::now(),
+        };
+        app.renew();
+        app
+    }
+
+    /// Чистая игра с настройками игрока.
+    fn renew(&mut self) {
+        let muted = self.game.muted;
+        self.game = Game::new(self.cfg.clone(), self.game.view);
+        self.game.muted = muted;
+        self.game.voice = self.audio.is_some();
+        (self.slot, self.keeper) = (None, None);
+        (self.held, self.release) = (false, None);
+        self.apply();
+    }
+
+    fn pixels(&self) -> Pixels {
+        match self.settings.pixels {
+            Pixels::Auto => self.fitting,
+            chosen => chosen,
+        }
+    }
+
+    fn apply(&mut self) {
+        self.game.pixels = self.pixels();
+        (self.game.zoom, self.game.mono) = (self.settings.zoom, self.settings.mono);
+        self.game.fps = self.settings.fps.then(|| self.game.fps.unwrap_or(0.0));
+    }
+
+    /// Запоминает то, что игрок поменял клавишами прямо в игре.
+    fn remember(&mut self) {
+        let old = self.settings.clone();
+        if self.game.pixels != self.pixels() {
+            self.settings.pixels = self.game.pixels;
+        }
+        let s = &mut self.settings;
+        (s.zoom, s.mono) = (self.game.zoom, self.game.mono);
+        s.fps = self.game.fps.is_some();
+        if *s != old {
+            self.write_settings();
+        }
+    }
+
+    fn write_settings(&mut self) {
+        let Some(file) = settings::path(self.config.as_deref()) else {
+            return;
+        };
+        let done = save::store(&file, &self.settings);
+        if let Some(menu) = &mut self.menu {
+            menu.settings = self.settings.clone();
+            if done.is_err() {
+                menu.note = "Настройки не записались: папка игры закрыта для записи".into();
+            }
+        }
+    }
+
+    fn slot_path(&self, slot: usize) -> Option<PathBuf> {
+        save::slot_path(self.config.as_deref(), slot)
+    }
+
+    fn slots(&self) -> Vec<Slot> {
+        (0..SLOTS)
+            .map(|i| self.slot_path(i).map_or(Slot::Empty, |p| save::peek(&p)))
+            .collect()
+    }
+
+    fn open_menu(&mut self) {
+        let page = if self.playing {
+            Page::Pause
+        } else {
+            Page::Main
+        };
+        let mut menu = Menu::new(page, self.slots(), self.settings.clone());
+        menu.current = self.slot;
+        self.menu = Some(menu);
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        (self.door, self.opening) = (None, None);
+        if std::mem::take(&mut self.held) {
+            self.release = Some(Instant::now() + PAUSE_TRAVEL);
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Some(mut s) = self.session.take() {
+            s.close();
+        }
+        self.close_menu();
+        self.playing = false;
+        self.renew();
+        self.open_menu();
+    }
+
+    fn play_solo(&mut self, slot: usize, fresh: bool) -> Result<(), String> {
+        let path = self.slot_path(slot);
+        if let Some(path) = path.as_deref().filter(|_| fresh) {
+            save::set_aside(path)
+                .map_err(|e| format!("Прежняя кампания не отложилась, не начинаю: {e}"))?;
+        }
+        self.renew();
+        self.keeper = Some(Keeper::solo(&mut self.game, path));
+        self.slot = Some(slot);
+        self.playing = true;
+        self.close_menu();
+        Ok(())
+    }
+
+    fn play_coop(&mut self, session: Session) {
+        self.renew();
+        let path = save::coop_path(self.config.as_deref());
+        self.keeper = Some(Keeper::coop(&mut self.game, path, session.is_guest()));
+        self.session = Some(session);
+        self.playing = true;
+        self.close_menu();
+    }
+
+    fn host(&mut self) -> Result<(), String> {
+        let session = Session::host(self.port, self.text.clone(), self.trouble)
+            .map_err(|e| format!("Порт {} не открылся, игра уже создана? {e}", self.port))?;
+        self.play_coop(session);
+        Ok(())
+    }
+
+    fn join(&mut self, address: &str) -> Result<(), String> {
+        let to = wire::address(address)?;
+        let session = Session::join(to, self.trouble).map_err(|e| e.to_string())?;
+        // Со своим --config это проба или вторая кампания: обычный адрес не трогаем.
+        if self.config.is_none() {
+            remember_address(address.trim());
+        }
+        self.play_coop(session);
+        Ok(())
+    }
+
+    fn meet(&mut self, text: &str) -> Result<(), String> {
+        let Some((door, _)) = &self.door else {
+            return Err("Сначала дождитесь своего кода".into());
+        };
+        let mate =
+            Invite::find(text).ok_or("Это не код или в нём опечатка. Скопируйте его целиком.")?;
+        fits(&door.me, &mate)?;
+        if let Some((door, _)) = self.door.take() {
+            let session = Session::meet(door, mate, self.text.clone(), self.trouble)
+                .map_err(|e| e.to_string())?;
+            self.play_coop(session);
+        }
+        Ok(())
+    }
+
+    /// Выполняет просьбу меню. Не вышло: причина видна там же.
+    fn obey(&mut self, order: Order) {
+        let done = match order {
+            Order::Play { slot, fresh } => self.play_solo(slot, fresh),
+            Order::Store(slot) => self.store(slot),
+            Order::Host => self.host(),
+            Order::Join(address) => self.join(&address),
+            Order::Meet(code) => self.meet(&code),
+            Order::Resume => {
+                self.close_menu();
+                Ok(())
+            }
+            Order::Title => {
+                self.leave();
+                Ok(())
+            }
+            Order::Exit => {
+                self.game.quit = true;
+                Ok(())
+            }
+            Order::OpenDoor { host } => {
+                self.open_door(host);
+                Ok(())
+            }
+            Order::CopyCode => match &self.door {
+                Some((door, _)) if clipboard::write(&door.me.code()) => {
+                    self.note("Код скопирован, отправьте его напарнику");
+                    Ok(())
+                }
+                Some(_) => Err("Не скопировалось: выделите код мышью с зажатым Shift".into()),
+                None => Err("Кода ещё нет".into()),
+            },
+            Order::Paste => match (clipboard::read(), &mut self.menu) {
+                (Some(text), Some(menu)) => {
+                    menu.field.clear();
+                    menu.paste(text.trim());
+                    Ok(())
+                }
+                _ => Err("В буфере обмена нет текста".into()),
+            },
+            Order::Tune => {
+                if let Some(menu) = &self.menu {
+                    self.settings = menu.settings.clone();
+                }
+                self.apply();
+                self.write_settings();
+                Ok(())
+            }
+            Order::NextTrack => {
+                if let Some(music) = &self.music {
+                    music.skip();
+                }
+                Ok(())
+            }
+            Order::Press(key) => {
+                self.game.press(key);
+                Ok(())
+            }
+        };
+        if let Err(why) = done {
+            self.note(&why);
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        if let Some(menu) = &mut self.menu {
+            menu.note = text.into();
+        }
+    }
+
+    /// Копия кампании в ячейку. Дальше игра пишется в прежнюю.
+    fn store(&mut self, slot: usize) -> Result<(), String> {
+        let (Some(save), Some(path)) = (self.game.save(), self.slot_path(slot)) else {
+            return Err("Сейчас сохранять нечего".into());
+        };
+        if self.slot != Some(slot) {
+            save::set_aside(&path)?;
+        }
+        save::store(&path, &save)?;
+        let slots = self.slots();
+        if let Some(menu) = &mut self.menu {
+            menu.slots = slots;
+        }
+        self.note(&format!("Сохранено в ячейку {}", slot + 1));
+        Ok(())
+    }
+
+    fn open_door(&mut self, host: bool) {
+        self.door = None;
+        let (send, receive) = mpsc::channel();
+        let port = self.port;
+        std::thread::spawn(move || {
+            // Меню закрыли, не дождавшись: код уже никому не нужен.
+            let _ = send.send(Door::open(port, host, reach::SERVERS));
+        });
+        self.opening = Some(receive);
+    }
+
+    /// Готов ли код для игры через интернет.
+    fn check_door(&mut self) {
+        let Some(menu) = &mut self.menu else { return };
+        if !matches!(menu.page(), Page::Internet { .. }) {
+            (self.door, self.opening) = (None, None);
+            return;
+        }
+        let Some(result) = self.opening.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return;
+        };
+        self.opening = None;
+        let kept = result.and_then(|door| {
+            let keeper = door.keep_open().map_err(|e| e.to_string())?;
+            Ok((door, keeper))
+        });
+        match kept {
+            Ok((door, keeper)) => {
+                menu.code = Code::Ready {
+                    code: door.me.code(),
+                    strict: door.me.strict,
+                };
+                self.door = Some((door, keeper));
+                // Курсор сразу на поле для кода напарника.
+                menu.hover(Some(1));
+            }
+            Err(why) => menu.code = Code::Failed(why),
+        }
+    }
+
+    fn key(&mut self, ev: KeyEvent, fresh: Option<Key>) {
+        if let Some(menu) = &mut self.menu {
+            if self.game.boot > 0.0 {
+                match fresh {
+                    Some(Key::Abort) => self.game.quit = true,
+                    Some(_) => self.game.boot = 0.0,
+                    None => {}
+                }
+                return;
+            }
+            if ev.kind == KeyEventKind::Release {
+                return;
+            }
+            let was = menu.chosen();
+            let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+            let order = menu.press(ev.code, ctrl, fresh);
+            self.click(was);
+            if let Some(order) = order {
+                self.obey(order);
+            }
+            self.enter_page();
+            return;
+        }
+        let Some(key) = fresh else { return };
+        // Сцена могла смениться в прошлом кадре уже после `watch`.
+        self.watch();
+        let (fight, held_up) = self.screen;
+        match key {
+            Key::Quit if (fight || held_up) && self.scene.elapsed() < CALM => {}
+            Key::Quit if fight || held_up => self.open_menu(),
+            Key::Menu => self.open_menu(),
+            _ => self.game.press(key),
+        }
+    }
+
+    /// Щелчок, когда выбор в меню сдвинулся.
+    fn click(&self, was: usize) {
+        let moved = self.menu.as_ref().is_some_and(|m| m.chosen() != was);
+        if let Some(audio) = self.audio.as_ref().filter(|_| moved && !self.game.muted) {
+            audio.play(Cue {
+                sound: Sound::Click,
+                pan: 0.0,
+                gain: 0.8,
+            });
+        }
+    }
+
+    /// Открыли ввод адреса: подставляем прошлый.
+    fn enter_page(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            let usual = self.config.is_none() && menu.page() == Page::Address;
+            if usual && menu.field.is_empty() && menu.note.is_empty() {
+                menu.field = last_address();
+            }
+        }
+    }
+
+    /// Мышь в меню. false: меню нет, разбирает игра.
+    fn mouse(&mut self, kind: MouseEventKind) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        let down = matches!(kind, MouseEventKind::Down(_));
+        if self.game.boot > 0.0 {
+            if down {
+                self.game.boot = 0.0;
+            }
+            return true;
+        }
+        let was = menu.chosen();
+        let row = title::row_at(menu, self.game.view, self.game.aim, self.playing);
+        menu.hover(row);
+        let order = match kind {
+            MouseEventKind::Down(MouseButton::Left) if row == Some(menu.chosen()) => menu.go(),
+            MouseEventKind::Down(MouseButton::Right) if menu.typing() => Some(Order::Paste),
+            MouseEventKind::ScrollUp => menu.turn(true),
+            MouseEventKind::ScrollDown => menu.turn(false),
+            _ => None,
+        };
+        self.click(was);
+        if let Some(order) = order {
+            self.obey(order);
+        }
+        self.enter_page();
+        true
+    }
+
+    /// Замечает, когда сменилась сцена.
+    fn watch(&mut self) {
+        let fight = matches!(self.game.stage, Stage::Fight);
+        let screen = (fight, self.game.hold.is_some());
+        if self.screen != screen {
+            (self.screen, self.scene) = (screen, Instant::now());
+        }
+    }
+
+    /// Время идёт: бой, сеть или картинка меню.
+    fn tick(&mut self, ticks: u32, cmd: Command) {
+        self.check_door();
+        let still = self.menu.is_some();
+        let cmd = if still { Command::default() } else { cmd };
+        if !self.playing {
+            let dt = ticks as f64 * DT;
+            self.game.time += dt;
+            self.game.boot -= dt;
+            return;
+        }
+        self.watch();
+        // Меню посреди общего боя: бой стоит, пока оно открыто.
+        let running = self.screen == (true, false) && !self.game.paused;
+        if still && self.session.is_some() && running && !self.held {
+            self.held = true;
+            self.game.press(Key::Pause);
+        }
+        let game = &mut self.game;
+        match &mut self.session {
+            Some(s) => {
+                s.receive(game);
+                (0..ticks).for_each(|_| s.step(game, cmd));
+                if self.release.is_some_and(|until| Instant::now() > until) {
+                    self.release = None;
+                }
+                if game.paused && self.release.take().is_some() {
+                    game.press(Key::Pause);
+                }
+                s.send(game);
+            }
+            None if still => {}
+            None => (0..ticks).for_each(|_| game.step(cmd)),
+        }
+        if self.session.as_ref().is_none_or(Session::ready) {
+            if let Some(keeper) = &mut self.keeper {
+                keeper.keep(game);
+            }
+        }
+    }
+
+    /// Отдаёт накопленные звуки, гул двигателей и пожелания к музыке.
+    fn sound(&mut self) {
+        let cues = std::mem::take(&mut self.game.cues);
+        let Some(audio) = &self.audio else { return };
+        let game = &self.game;
+        let fighting = self.playing && matches!(game.stage, Stage::Fight);
+        let stopped = game.paused || game.hold.is_some() || self.menu.is_some();
+        let silent = game.muted || stopped || !fighting;
+        let engines = &game.ship.engines[..game.ship.design.main_engines];
+        let level = engines.iter().map(|e| e.level).sum::<f64>() / engines.len().max(1) as f64;
+        audio.engine(if silent { 0.0 } else { level as f32 }, game.ship.boosting);
+        if !game.muted {
+            cues.into_iter().for_each(|c| audio.play(c));
+        }
+        let (music, effects) = self.settings.volumes();
+        // В паузе музыка тише, но в настройках громкость слышно как есть.
+        let tuning = matches!(self.menu.as_ref().map(Menu::page), Some(Page::Settings));
+        let hush = match () {
+            _ if game.muted => 0.0,
+            _ if self.playing && stopped && !tuning => 0.45,
+            _ => 1.0,
+        };
+        audio.volumes(music * hush, effects);
+        if let Some(player) = &self.music {
+            player.play(self.mood(), game.wave);
+            if let Some(menu) = &mut self.menu {
+                menu.track = Some(player.title());
+            }
+        }
+    }
+
+    fn mood(&self) -> Mood {
+        let game = &self.game;
+        let waves = &game.cfg.battle.waves;
+        match game.stage {
+            _ if !self.playing => Mood::Menu,
+            Stage::Talk(_) | Stage::Forge(_) => Mood::Calm,
+            Stage::Fight if game.wave == 0 || waves.is_empty() => Mood::Battle,
+            Stage::Fight => {
+                let wave = &waves[(game.wave - 1) % waves.len()];
+                let flagship = |&i: &usize| game.cfg.enemies[i - 1].hangar.is_some();
+                if wave.iter().any(flagship) {
+                    Mood::Boss
+                } else {
+                    Mood::Battle
+                }
+            }
+        }
+    }
+}
+
+fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -283,21 +864,9 @@ fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) ->
     }
 
     let (w, h) = terminal::size()?;
-    let mut game = Game::new(cfg, (w as usize, h as usize));
-    let mut keeper = match &session {
-        None => Keeper::solo(&mut game, save_path),
-        Some(s) => Keeper::coop(&mut game, save_path, s.is_guest()),
-    };
-    if session.is_none() {
-        game.boot = BOOT_SECONDS;
-    }
-    let volume = game.cfg.sound.volume;
-    let audio = (volume > 0.0).then(|| Audio::open(volume as f32)).flatten();
-    game.voice = audio.is_some();
-    if game.pixels == Pixels::Auto {
-        game.pixels = detect_pixels();
-    }
+    let mut app = app((w as usize, h as usize));
     let mut renderer = Renderer::default();
+    let mut cover = Title::default();
     let mut frame = Buffer::new(w as usize, h as usize);
     // Объявлен после охраны терминала, поэтому заканчивает вывод до неё.
     let screen = Printer::new(io::stdout());
@@ -309,7 +878,7 @@ fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) ->
     let mut next_frame = last;
     let (mut counted, mut frames) = (last, 0);
 
-    while !game.quit {
+    while !app.game.quit {
         // Ждём кадра, сразу разбирая ввод.
         loop {
             let wait = next_frame.saturating_duration_since(Instant::now());
@@ -318,14 +887,18 @@ fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) ->
             }
             match event::read()? {
                 Event::Key(ev) => {
-                    if let Some(key) = input.key(ev, Instant::now()) {
-                        game.press(key);
-                    }
+                    let fresh = input.key(ev, Instant::now());
+                    app.key(ev, fresh);
                 }
                 Event::Mouse(m) => {
-                    game.aim = (m.column, m.row);
-                    game.hover();
+                    app.game.aim = (m.column, m.row);
+                    let taken = app.mouse(m.kind);
+                    let game = &mut app.game;
+                    if !taken {
+                        game.hover();
+                    }
                     match m.kind {
+                        _ if taken => mouse_held = false,
                         MouseEventKind::ScrollUp => game.press(Key::ZoomIn),
                         MouseEventKind::ScrollDown => game.press(Key::ZoomOut),
                         MouseEventKind::Down(MouseButton::Left) => mouse_held = !game.click(),
@@ -341,11 +914,15 @@ fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) ->
                 }
                 Event::FocusGained => focused = true,
                 Event::Resize(w, h) => {
-                    game.view = (w as usize, h as usize);
+                    app.game.view = (w as usize, h as usize);
                     frame = Buffer::new(w as usize, h as usize);
                     screen.refresh();
                 }
-                Event::Paste(_) => {}
+                Event::Paste(text) => {
+                    if let Some(menu) = app.menu.as_mut().filter(|m| m.typing()) {
+                        menu.paste(&text);
+                    }
+                }
             }
             if Instant::now() >= next_frame {
                 break;
@@ -354,37 +931,29 @@ fn run(cfg: Config, save_path: Option<PathBuf>, mut session: Option<Session>) ->
         let now = Instant::now();
         next_frame = (next_frame + FRAME).max(now);
         input.expire(now);
-        game.trigger = mouse_held || input.firing();
+        app.game.trigger = app.menu.is_none() && (mouse_held || input.firing());
         input.set_shift(focused && shift_down());
 
         let ticks = clock.advance(now - last);
         last = now;
-        if let Some(s) = &mut session {
-            s.receive(&mut game);
+        app.tick(ticks, input.command());
+        app.remember();
+        app.sound();
+        if app.playing || app.game.boot > 0.0 {
+            renderer.draw(&app.game, &mut frame);
         }
-        for _ in 0..ticks {
-            match &mut session {
-                Some(s) => s.step(&mut game, input.command()),
-                None => game.step(input.command()),
-            }
+        if let Some(menu) = app.menu.as_ref().filter(|_| app.game.boot <= 0.0) {
+            cover.draw(menu, &app.game, app.playing, &mut frame);
         }
-        if let Some(s) = &mut session {
-            s.send(&mut game);
-        }
-        if session.as_ref().is_none_or(Session::ready) {
-            keeper.keep(&mut game);
-        }
-        sound(&mut game, audio.as_ref());
-        renderer.draw(&game, &mut frame);
         screen.show(&mut frame)?;
         frames += 1;
         let passed = (now - counted).as_secs_f64();
         if passed >= 0.5 {
-            game.fps = game.fps.map(|_| frames as f64 / passed);
+            app.game.fps = app.game.fps.map(|_| frames as f64 / passed);
             (counted, frames) = (now, 0);
         }
     }
-    if let Some(s) = &mut session {
+    if let Some(s) = &mut app.session {
         s.close();
     }
     Ok(())
@@ -530,20 +1099,6 @@ fn behind_terminal() -> bool {
 #[cfg(not(windows))]
 fn behind_terminal() -> bool {
     false
-}
-
-/// Отдаёт накопленные звуки и гул двигателей.
-fn sound(game: &mut Game, audio: Option<&Audio>) {
-    let cues = std::mem::take(&mut game.cues);
-    let Some(audio) = audio else { return };
-    let fighting = matches!(game.stage, Stage::Fight);
-    let silent = game.muted || game.paused || game.hold.is_some() || game.boot > 0.0 || !fighting;
-    let engines = &game.ship.engines[..game.ship.design.main_engines];
-    let level = engines.iter().map(|e| e.level).sum::<f64>() / engines.len().max(1) as f64;
-    audio.engine(if silent { 0.0 } else { level as f32 }, game.ship.boosting);
-    if !game.muted {
-        cues.into_iter().for_each(|c| audio.play(c));
-    }
 }
 
 /// Предупреждает, что управление будет хуже. false: игрок передумал.

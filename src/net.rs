@@ -552,7 +552,7 @@ impl Host {
             let mut lines = vec!["ЖДЁМ НАПАРНИКА".to_string()];
             lines.extend(self.addresses.iter().cloned());
             lines.push("Enter: начать одному, он войдёт позже".into());
-            lines.push("Esc: выйти".into());
+            lines.push("Esc: меню".into());
             Some(Hold {
                 lines,
                 can_go: true,
@@ -624,7 +624,7 @@ fn lost(title: &str, silent: f64, go: &str) -> Hold {
         format!("ждём ещё {:.0} с", (PATIENCE - silent).ceil())
     };
     Hold {
-        lines: vec![title.into(), rest, "Esc: выйти".into()],
+        lines: vec![title.into(), rest, "Esc: меню".into()],
         can_go,
     }
 }
@@ -787,7 +787,7 @@ impl Guest {
             return true;
         }
         let go = "Enter: продолжить одному с начала волны";
-        let quit = "Esc: выйти".to_string();
+        let quit = "Esc: меню".to_string();
         game.hold = if self.left {
             Some(Hold {
                 lines: vec!["НАПАРНИК ЗАКРЫЛ ИГРУ".into(), go.into(), quit],

@@ -25,9 +25,9 @@ pub struct Area {
 }
 
 /// Портрет, уменьшенный под размер окна.
-struct Face {
-    w: usize,
-    px: Vec<(Rgb, u8)>,
+pub(crate) struct Face {
+    pub w: usize,
+    pub px: Vec<(Rgb, u8)>,
 }
 
 /// Готовые картинки, которые не меняются от кадра к кадру.
@@ -48,6 +48,17 @@ fn face_size(rows: usize, cols: usize) -> (usize, usize) {
 fn shrink(slot: usize, w: usize, h: usize) -> Face {
     let size = FACE.0 * FACE.1 * 4;
     let source = &PORTRAITS[slot * size..(slot + 1) * size];
+    let all = Area {
+        x: 0,
+        y: 0,
+        w: FACE.0,
+        h: FACE.1,
+    };
+    resample(source, FACE.0, all, w, h)
+}
+
+/// Кусок картинки шириной `wide` точек в новом размере, с возвращённой резкостью.
+pub(crate) fn resample(source: &[u8], wide: usize, part: Area, w: usize, h: usize) -> Face {
     let span = |i: usize, n: usize, full: usize| {
         let from = i * full / n;
         from..((i + 1) * full).div_ceil(n).clamp(from + 1, full)
@@ -56,9 +67,9 @@ fn shrink(slot: usize, w: usize, h: usize) -> Face {
     for y in 0..h {
         for x in 0..w {
             let (mut sum, mut n) = ([0u32; 4], 0);
-            for sy in span(y, h, FACE.1) {
-                for sx in span(x, w, FACE.0) {
-                    let at = (sy * FACE.0 + sx) * 4;
+            for sy in span(y, h, part.h) {
+                for sx in span(x, w, part.w) {
+                    let at = ((part.y + sy) * wide + part.x + sx) * 4;
                     for (slot, v) in sum.iter_mut().zip(&source[at..at + 4]) {
                         *slot += *v as u32;
                     }
@@ -199,7 +210,7 @@ impl Props {
 }
 
 /// Оттенок люминофора по яркости.
-fn green(c: Rgb) -> Rgb {
+pub(crate) fn green(c: Rgb) -> Rgb {
     let v = (c.0 as f64 * 0.3 + c.1 as f64 * 0.59 + c.2 as f64 * 0.11) / 255.0;
     mix((2, 9, 5), (176, 255, 184), v)
 }
@@ -328,7 +339,7 @@ pub fn talk(game: &Game, talk: &Talk, props: &mut Props, canvas: &mut Canvas, b:
         .collect();
     b.text(x, y + 9, &wave, DIM);
     let count = format!("{}/{}", talk.at + 1, talk.lines.len());
-    b.text(x, y + 10, "Enter: дальше   Esc: пропустить", MID);
+    b.text(x, y + 10, "Enter: дальше   Esc: пропустить   F1: меню", MID);
     let end = x + text_w as i64 - count.chars().count() as i64;
     b.text(end, y + 10, &count, DIM);
     if let Some(text) = ui::consent(game) {
@@ -458,8 +469,8 @@ pub fn forge(
         b.text(x + 2, l.row(ALL.len()) as i64, &go, MID);
     }
     let help = match ui::consent(game) {
-        Some(_) => "W/S  Enter купить  Tab корабль  Esc готов",
-        None => "W/S выбор  Enter купить  Esc в бой",
+        Some(_) => "W/S  Enter купить  Tab корабль  Esc готов  F1 меню",
+        None => "W/S выбор  Enter купить  Esc в бой  F1 меню",
     };
     b.text(x + 3, y + l.list.h as i64 - 2, help, DIM);
 

@@ -119,13 +119,7 @@ impl Renderer {
 
     fn scene(&mut self, game: &Game, b: &mut Buffer) {
         if b.w < MIN_SIZE.0 || b.h < MIN_SIZE.1 {
-            ui::blank(b);
-            let y = b.h as i64 / 2;
-            b.centered(y - 1, "Увеличьте окно", ui::HIGH);
-            let (w, h) = MIN_SIZE;
-            let sizes = format!("нужно {w}x{h}, сейчас {}x{}", b.w, b.h);
-            b.centered(y, &sizes, ui::MID);
-            return;
+            return ui::cramped(b, MIN_SIZE);
         }
         if game.boot > 0.0 {
             self.boot_total = self.boot_total.max(game.boot);

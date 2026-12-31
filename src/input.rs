@@ -30,6 +30,8 @@ pub enum Key {
     Confirm,
     NewGame,
     Fps,
+    /// Меню с любого экрана.
+    Menu,
     /// Ctrl+C: выход с любого экрана.
     Abort,
 }
@@ -71,6 +73,7 @@ fn map(code: KeyCode) -> Option<Key> {
         KeyCode::BackTab => Key::PrevShip,
         KeyCode::Esc => Key::Quit,
         KeyCode::Enter => Key::Confirm,
+        KeyCode::F(1) => Key::Menu,
         KeyCode::F(3) => Key::Fps,
         _ => return None,
     })

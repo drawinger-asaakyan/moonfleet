@@ -6,14 +6,18 @@ use moonfleet::coop::Hold;
 use moonfleet::enemy::Enemy;
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::Key;
+use moonfleet::menu::{Code, Menu, Page, Why};
 use moonfleet::physics::{Command, Ship};
 use moonfleet::render::Renderer;
+use moonfleet::save::{Save, Slot};
 use moonfleet::screen::{Buffer, Screen};
+use moonfleet::settings::Settings;
 use moonfleet::ship::Design;
 use moonfleet::story::{self, Talk};
+use moonfleet::title::Title;
 use moonfleet::vec2::v2;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Целится с упреждением в ближайшего врага и стреляет.
 fn autopilot(game: &mut Game) {
@@ -122,6 +126,7 @@ fn main() {
     if !live {
         roster(&dir);
         report += &screens(&dir, view);
+        report += &menus(&dir, view);
     }
     if live {
         std::fs::write(format!("{dir}/live.txt"), report).expect("write");
@@ -200,25 +205,95 @@ fn screens(dir: &str, view: (usize, usize)) -> String {
             spent / frames as f64,
             bytes as f64 / 1024.0 / frames as f64
         );
-        let mut out = format!("{} {}\n", frame.w, frame.h);
-        for y in 0..frame.h {
-            for x in 0..frame.w {
-                let c = frame.get(x, y);
-                let bits = (0..=255u8).find(|&b| octant(b) == c.ch);
-                out += &format!(
-                    "{} {} {} {} {} {} {} {}\n",
-                    c.ch as u32,
-                    bits.map_or(-1, |b| b as i32),
-                    c.fg.0,
-                    c.fg.1,
-                    c.fg.2,
-                    c.bg.0,
-                    c.bg.1,
-                    c.bg.2
-                );
+        cells(dir, name, &frame);
+    }
+    report
+}
+
+fn cells(dir: &str, name: &str, frame: &Buffer) {
+    let mut out = format!("{} {}\n", frame.w, frame.h);
+    for y in 0..frame.h {
+        for x in 0..frame.w {
+            let c = frame.get(x, y);
+            let bits = (0..=255u8).find(|&b| octant(b) == c.ch);
+            out += &format!(
+                "{} {} {} {} {} {} {} {}\n",
+                c.ch as u32,
+                bits.map_or(-1, |b| b as i32),
+                c.fg.0,
+                c.fg.1,
+                c.fg.2,
+                c.bg.0,
+                c.bg.1,
+                c.bg.2
+            );
+        }
+    }
+    std::fs::write(format!("{dir}/{name}.cells"), out).expect("write");
+}
+
+/// Главное меню и пауза поверх боя.
+fn menus(dir: &str, big: (usize, usize)) -> String {
+    let cfg = Config::parse(DEFAULT).expect("config");
+    let mut report = String::new();
+    let small = (100, 30);
+    for (name, page, view, pixels) in [
+        ("menu_main", Page::Main, big, Pixels::Octant),
+        ("menu_wide", Page::Main, (240, 65), Pixels::Octant),
+        ("menu_small", Page::Main, small, Pixels::Octant),
+        ("menu_half", Page::Main, big, Pixels::Half),
+        ("menu_slots", Page::Slots(Why::New), big, Pixels::Octant),
+        (
+            "menu_net",
+            Page::Internet { host: true },
+            small,
+            Pixels::Octant,
+        ),
+        ("menu_settings", Page::Settings, small, Pixels::Octant),
+        ("menu_controls", Page::Controls, small, Pixels::Octant),
+        ("menu_pause", Page::Pause, big, Pixels::Octant),
+    ] {
+        let mut game = Game::new(cfg.clone(), view);
+        game.pixels = pixels;
+        let slot = |wave| Slot::Ready {
+            save: Save::new(&cfg.ships[0].name, (wave, 9, 140), [0; 8], true),
+            at: SystemTime::now(),
+        };
+        let slots = vec![slot(6), slot(2), Slot::Empty];
+        let mut menu = Menu::new(page, slots, Settings::new(&cfg));
+        menu.current = Some(0);
+        menu.track = Some("Meet Matt Stryker".into());
+        menu.code = Code::Ready {
+            code: "0123456789ABCDEFGHJKMNPQ".into(),
+            strict: false,
+        };
+        let playing = page == Page::Pause;
+        let mut renderer = Renderer::default();
+        let (mut cover, mut screen) = (Title::default(), Screen::new());
+        let mut frame = Buffer::new(view.0, view.1);
+        let (mut spent, mut bytes, mut first) = (0.0, 0, 0.0);
+        for i in 0..240 {
+            game.time += 1.0 / 60.0;
+            if playing {
+                renderer.draw(&game, &mut frame);
+            }
+            let start = Instant::now();
+            cover.draw(&menu, &game, playing, &mut frame);
+            let out = screen.diff(&frame).expect("diff").len();
+            let took = start.elapsed().as_secs_f64() * 1000.0;
+            if i == 0 {
+                first = took;
+            } else {
+                spent += took;
+                bytes += out;
             }
         }
-        std::fs::write(format!("{dir}/{name}.cells"), out).expect("write");
+        report += &format!(
+            "{name}: первый кадр {first:.0} мс, дальше {:.2} мс и {:.1} КБ\n",
+            spent / 239.0,
+            bytes as f64 / 1024.0 / 239.0
+        );
+        cells(dir, name, &frame);
     }
     report
 }

@@ -1,9 +1,12 @@
-//! Звук: всё синтезируется на ходу, файлов нет.
+//! Звук: эффекты синтезируются на ходу, музыку подаёт `music`.
 
+use crate::music::{lock, Ring};
 use std::f32::consts::TAU;
 
 pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
+/// Записи сведены до предела, а пушки должны быть слышны поверх них.
+const MUSIC_LEVEL: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Sound {
@@ -72,6 +75,9 @@ pub struct Mixer {
     boost: f32,
     rumble: (f32, f32),
     hum: f32,
+    music: Option<Ring>,
+    music_goal: f32,
+    music_now: f32,
 }
 
 impl Mixer {
@@ -85,7 +91,19 @@ impl Mixer {
             boost: 0.0,
             rumble: (0.0, 0.0),
             hum: 0.0,
+            music: None,
+            music_goal: 0.0,
+            music_now: 0.0,
         }
+    }
+
+    pub fn connect(&mut self, ring: Ring) {
+        self.music = Some(ring);
+    }
+
+    /// Громкость музыки и эффектов от 0 до 1. Музыка меняется плавно.
+    pub fn volumes(&mut self, music: f32, effects: f32) {
+        (self.music_goal, self.volume) = (music * MUSIC_LEVEL, effects);
     }
 
     pub fn play(&mut self, cue: Cue) {
@@ -113,7 +131,13 @@ impl Mixer {
     /// Заполняет чередующиеся левый и правый отсчёты.
     pub fn render(&mut self, out: &mut [i16]) {
         let dt = 1.0 / RATE as f32;
+        let music = self.music.clone();
+        let mut music = music.as_ref().map(|ring| lock(ring));
         for frame in out.as_chunks_mut::<2>().0 {
+            // Нет готового куска: тишина, игра файлы не ждёт.
+            let tune = music.as_mut().and_then(|m| m.pop_front());
+            let tune = tune.unwrap_or_default();
+            self.music_now += (self.music_goal - self.music_now) * dt * 5.0;
             let (mut left, mut right) = (0.0, 0.0);
             for v in &mut self.voices {
                 let s = v.sample(noise(&mut self.seed), dt) * v.cue.gain;
@@ -128,9 +152,10 @@ impl Mixer {
             self.hum = (self.hum + (38.0 + 14.0 * self.engine) * dt).fract();
             let engine = self.rumble.1 * 2.6 + (self.hum * TAU).sin() * 0.05;
             let engine = engine * self.engine.min(1.8);
-            for (slot, s) in frame.iter_mut().zip([left, right]) {
+            for ((slot, s), tune) in frame.iter_mut().zip([left, right]).zip(tune) {
+                let sum = (s + engine) * self.volume + tune * self.music_now;
                 // Мягкое ограничение вместо хрипа.
-                *slot = (((s + engine) * self.volume).tanh() * 32_000.0) as i16;
+                *slot = (sum.tanh() * 32_000.0) as i16;
             }
         }
         self.voices.retain(|v| v.t < v.cue.sound.length());
@@ -231,7 +256,7 @@ pub use output::Audio;
 /// Вывод через winmm: он есть в любой Windows и сам подгоняет формат под звуковую карту.
 #[cfg(windows)]
 mod output {
-    use super::{Cue, Mixer, RATE};
+    use super::{Cue, Mixer, Ring, RATE};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -327,6 +352,12 @@ mod output {
         pub fn engine(&self, level: f32, boost: bool) {
             self.mixer().engine(level, boost);
         }
+        pub fn connect(&self, ring: Ring) {
+            self.mixer().connect(ring);
+        }
+        pub fn volumes(&self, music: f32, effects: f32) {
+            self.mixer().volumes(music, effects);
+        }
     }
 
     impl Drop for Audio {
@@ -391,7 +422,7 @@ mod output {
 /// Вне Windows игра пока беззвучна.
 #[cfg(not(windows))]
 mod output {
-    use super::Cue;
+    use super::{Cue, Ring};
 
     pub struct Audio;
 
@@ -401,6 +432,8 @@ mod output {
         }
         pub fn play(&self, _cue: Cue) {}
         pub fn engine(&self, _level: f32, _boost: bool) {}
+        pub fn connect(&self, _ring: Ring) {}
+        pub fn volumes(&self, _music: f32, _effects: f32) {}
     }
 }
 
@@ -473,5 +506,24 @@ mod tests {
             });
         }
         assert!(m.voices.len() <= MAX_VOICES);
+    }
+
+    #[test]
+    fn music_follows_its_own_volume_and_never_blocks() {
+        let ring = Ring::default();
+        lock(&ring).extend(vec![[0.8, -0.8]; RATE as usize]);
+        let mut mixer = Mixer::new(0.0);
+        mixer.connect(ring.clone());
+        mixer.volumes(1.0, 0.0);
+        let mut out = vec![0i16; RATE as usize * 2];
+        mixer.render(&mut out);
+        let wanted = (0.8 * MUSIC_LEVEL).tanh() * 32_000.0;
+        let last = &out[out.len() - 2..];
+        assert!((last[0] as f32 - wanted).abs() < 400.0 && last[1] < 0);
+        // Громкость нарастает, а не щёлкает.
+        assert!(out[0].abs() < 50);
+        // Поток с музыкой не успел: тишина вместо ожидания.
+        mixer.render(&mut out);
+        assert!(lock(&ring).is_empty() && out.iter().all(|&s| s == 0));
     }
 }

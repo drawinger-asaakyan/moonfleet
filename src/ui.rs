@@ -160,7 +160,7 @@ pub fn draw(game: &Game, b: &mut Buffer) {
     journal(game, &mut p);
     dial_labels(game, &mut p);
     let y = p.b.h as i64 - 1;
-    let help = "WASD тяга │ Space форсаж │ ЛКМ огонь │ ПКМ/Q ракета │ F дух │ Tab корабль │ T учения │ R повтор │ M звук │ Esc";
+    let help = "WASD тяга │ Space форсаж │ ЛКМ огонь │ ПКМ/Q ракета │ F дух │ Tab корабль │ T учения │ R повтор │ M звук │ Esc меню";
     let help = match game.mate {
         Some(_) => help.replace("T учения", "P пауза"),
         None => help.to_string(),
@@ -716,22 +716,26 @@ pub fn consent(game: &Game) -> Option<&'static str> {
     })
 }
 
+/// Рамка буквами: надпись поверх готовой картинки.
+pub fn frame(b: &mut Buffer, (x, y, w, h): (i64, i64, i64, i64), mono: bool) {
+    let [light, _, _, gap] = metal(mono);
+    fill(b, x, y, w, h);
+    for row in [y, y + h - 1] {
+        b.print(x, row, &"▄".repeat(w as usize), gap, light);
+    }
+    for row in y + 1..y + h - 1 {
+        b.print(x, row, " ", gap, light);
+        b.print(x + w - 1, row, " ", gap, light);
+    }
+}
+
 fn notice(p: &mut Panel, y: i64, lines: &[String], urgent: bool) {
     let Some(widest) = lines.iter().map(|l| l.chars().count() as i64).max() else {
         return;
     };
     let (w, h) = (widest + 6, lines.len() as i64 + 2);
     let x = (p.b.w as i64 - w) / 2;
-    // Рамка буквами: надпись поверх готовой картинки.
-    let [light, _, _, gap] = metal(p.mono);
-    p.fill(x, y, w, h);
-    for row in [y, y + h - 1] {
-        p.b.print(x, row, &"▄".repeat(w as usize), gap, light);
-    }
-    for row in y + 1..y + h - 1 {
-        p.b.print(x, row, " ", gap, light);
-        p.b.print(x + w - 1, row, " ", gap, light);
-    }
+    frame(p.b, (x, y, w, h), p.mono);
     for (i, line) in lines.iter().enumerate() {
         let state = match (i, urgent) {
             (0, true) => State::Bad,
@@ -821,7 +825,16 @@ pub fn boot(game: &Game, b: &mut Buffer, total: f64) {
         typed = typed.saturating_sub(line.chars().count());
         b.text(b.w as i64 / 2 - 24, top + 2 + i as i64, &shown, MID);
     }
-    b.centered(b.h as i64 - 1, "любая клавиша: к бою", DIM);
+    b.centered(b.h as i64 - 1, "любая клавиша: дальше", DIM);
+}
+
+/// Окно меньше, чем нужно.
+pub fn cramped(b: &mut Buffer, (w, h): (usize, usize)) {
+    blank(b);
+    let y = b.h as i64 / 2;
+    b.centered(y - 1, "Увеличьте окно", HIGH);
+    let sizes = format!("нужно {w}x{h}, сейчас {}x{}", b.w, b.h);
+    b.centered(y, &sizes, MID);
 }
 
 /// Одна клетка фона под цвет экрана когитатора.
