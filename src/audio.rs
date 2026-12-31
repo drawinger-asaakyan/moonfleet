@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
 /// Записи сведены до предела, а пушки должны быть слышны поверх них.
-const MUSIC_LEVEL: f32 = 0.55;
+const MUSIC_LEVEL: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Sound {
