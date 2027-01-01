@@ -1,8 +1,10 @@
 [package]
 name = "moonfleet"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Пиксельный полёт тяжёлых кораблей над безвоздушной луной"
+license = "MIT"
+repository = "https://github.com/drawinger-asaakyan/moonfleet"
 
 [dependencies]
 crossterm = "0.29"

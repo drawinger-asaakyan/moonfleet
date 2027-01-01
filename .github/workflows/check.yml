@@ -1,0 +1,50 @@
+name: Проверка
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Тесты
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Инструменты
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+  build:
+    name: Сборка
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Инструменты
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Игра для Linux
+        run: bash build-linux.sh
+      - name: Игра для Windows
+        run: bash build-windows.sh
+      - name: Архивы
+        run: |
+          python3 tools/pack.py
+          sha256sum moonfleet-windows.zip moonfleet-linux.tar.gz | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moonfleet
+          path: |
+            moonfleet-windows.zip
+            moonfleet-linux.tar.gz
+            SHA256SUMS.txt

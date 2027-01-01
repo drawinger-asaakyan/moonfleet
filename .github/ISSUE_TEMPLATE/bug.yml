@@ -1,0 +1,15 @@
+name: Ошибка
+description: Что-то сломалось или выглядит не так
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: Что случилось, description: Что делали и что ожидали увидеть. Снимок экрана очень поможет.}
+    validations: {required: true}
+  - type: input
+    id: where
+    attributes: {label: Система и терминал, placeholder: "Windows 11, Windows Terminal 1.25"}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Версия игры, placeholder: "1.0.0"}

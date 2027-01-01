@@ -1,4 +1,4 @@
-"""Собирает архивы для друзей, moonfleet-friends.zip (Windows) и moonfleet-linux.tar.gz: игра без музыки, сохранений и личных настроек.
+"""Собирает архивы для друзей, moonfleet-windows.zip (Windows) и moonfleet-linux.tar.gz: игра без музыки, сохранений и личных настроек.
 Запуск из папки игры после сборки: python tools/pack.py"""
 import io, pathlib, re, tarfile, zipfile
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -46,7 +46,9 @@ Alacritty. В GNOME Terminal и Konsole игра предупредит и по�
 Вставить код или адрес: Ctrl+Shift+V.
 
 ''' + HELP[HELP.index('КЛАВИШИ'):].replace('из одного архива', 'Windows и Linux играют вместе')
-out = root / 'moonfleet-friends.zip'
+# Лицензии едут вместе с игрой.
+legal = {f.name: f.read_bytes() for f in [root / 'LICENSE', root / 'NOTICE.md', root / 'docs' / 'THIRD_PARTY_LICENSES.txt']}
+out = root / 'moonfleet-windows.zip'
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     # Названия своих дорожек друзьям ни к чему: у них играет всё, что лежит в music.
     cfg = (root / 'config.toml').read_bytes().decode('utf8')
@@ -54,6 +56,8 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     z.writestr('moonfleet/config.toml', cfg.encode('utf8'))
     for f in [root / 'moonfleet.exe', *sorted(root.glob('*.cmd'))]:
         z.write(f, f'moonfleet/{f.name}')
+    for name, text in legal.items():
+        z.writestr(f'moonfleet/{name}', text)
     z.writestr('moonfleet/Прочти меня.txt', '\ufeff' + HELP.replace('\n', '\r\n'))
 print(out.name, f'{out.stat().st_size / 1e6:.1f} МБ')
 for i in zipfile.ZipFile(out).infolist(): print(' ', i.filename, i.file_size)
@@ -64,6 +68,7 @@ if (root / 'moonfleet').is_file():
             ('moonfleet', (root / 'moonfleet').read_bytes(), 0o755),
             ('config.toml', cfg.replace('\r\n', '\n').encode('utf8'), 0o644),
             ('Прочти меня.txt', LINUX.encode('utf8'), 0o644),
+            *((name, text, 0o644) for name, text in legal.items()),
         ]:
             i = tarfile.TarInfo(f'moonfleet/{name}')
             i.size, i.mode, i.mtime = len(data), mode, int((root / 'moonfleet').stat().st_mtime)

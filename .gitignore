@@ -2,6 +2,8 @@ target/
 *save.toml
 *.broken.toml
 moonfleet.exe
+HANDOFF.md
+SHA256SUMS.txt
 /moonfleet
 *.tar.gz
 coop-address.txt

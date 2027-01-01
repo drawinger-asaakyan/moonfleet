@@ -1,0 +1,37 @@
+name: Релиз
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Инструменты
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Метка совпадает с версией
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test
+      - name: Игра для Linux
+        run: bash build-linux.sh
+      - name: Игра для Windows
+        run: bash build-windows.sh
+      - name: Архивы
+        run: |
+          python3 tools/pack.py
+          sha256sum moonfleet-windows.zip moonfleet-linux.tar.gz | tee SHA256SUMS.txt
+      - name: Выложить
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          moonfleet-windows.zip moonfleet-linux.tar.gz SHA256SUMS.txt
+          --verify-tag --title "Moonfleet ${GITHUB_REF_NAME#v}"
+          --notes-file "docs/releases/$GITHUB_REF_NAME.md"
