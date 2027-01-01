@@ -510,10 +510,11 @@ fn arms(dir: &str) {
     fly(&mut g, 100);
     g.aim_at = Some(g.ship.pos + v2(70.0, 25.0));
     g.press(Key::Warp);
-    fly(&mut g, 8);
-    draw("warp_a", &g);
-    fly(&mut g, 22);
-    draw("warp_b", &g);
+    // Весь переход: от вспышки до тающих облаков.
+    for (i, ticks) in [2, 5, 7, 8, 10, 16, 28, 44, 70].into_iter().enumerate() {
+        fly(&mut g, ticks);
+        draw(&format!("warp_{i}"), &g);
+    }
 }
 
 fn film(dir: &str) {

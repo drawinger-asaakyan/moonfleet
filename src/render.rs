@@ -1,3 +1,5 @@
+mod rift;
+
 use crate::canvas::{density, glow, mix, scale, Canvas};
 use crate::combat::{beam_end, lead};
 use crate::effects::{hash, Kind};
@@ -187,6 +189,7 @@ impl Renderer {
             ground(game, &view, &self.soil, &tops, c);
             border(game, &view, c);
         }
+        rift::storm(game, &view, c);
         for (s, enemy, livery, sprite) in &ships {
             let pose = Pose::new(s, &view);
             flames(game.time, s, *livery, &pose, &view, &tops, c);
@@ -201,7 +204,7 @@ impl Renderer {
         beams(game, &view, c);
         charges(game, &view, c);
         lances(game, &view, c);
-        rifts(game, &view, c);
+        rift::rifts(game, &view, c);
         missiles(game, &view, c);
         shells(game, &view, c);
         particles(game, &view, c);
@@ -933,8 +936,9 @@ fn particles(game: &Game, view: &View, c: &mut Canvas) {
             Kind::Ether => {
                 let (x, y) = view.pixel(p.pos);
                 let (tx, ty) = view.pixel(p.pos - p.vel * 0.03);
-                c.set(tx, ty, if k > 0.5 { PLASMA[1] } else { PLASMA[2] });
-                c.set(x, y, if k > 0.5 { PLASMA[0] } else { PLASMA[1] });
+                let hot = if k > 0.5 { 0 } else { 1 };
+                c.set(tx, ty, rift::WARP[hot + 2]);
+                c.set(x, y, rift::WARP[hot + 1]);
             }
             Kind::Flash => puff(c, p.pos, 1.6, 4.0, (255, 248, 205)),
             Kind::Fire => {
@@ -1420,27 +1424,6 @@ fn lances(game: &Game, view: &View, c: &mut Canvas) {
                     c.set(x, y, tone);
                 }
             });
-        }
-    }
-}
-
-/// Варп-прыжок: кольцо схлопывается там, где корабль был, и расходится там, где он теперь.
-fn rifts(game: &Game, view: &View, c: &mut Canvas) {
-    for r in &game.effects.rifts {
-        let k = r.freshness().max(0.0);
-        trail(view, r.from, r.to, |d, x, y| {
-            if unit(key((d * 2.0) as i64, 0, 52)) < k * 0.8 {
-                c.set(x, y, if k > 0.6 { PLASMA[1] } else { PLASMA[2] });
-            }
-        });
-        for (at, size) in [(r.from, r.size * k), (r.to, r.size * (1.7 - 0.9 * k))] {
-            let thick = 0.8 + 1.8 * k;
-            for (x, y) in view.around(at, size + thick, c) {
-                let gap = ((view.world(x, y) - at).len() - size).abs() / thick;
-                if gap < 1.0 && (1.0 - gap * 0.5) * k * 1.6 > dither(x, y) {
-                    c.set(x, y, PLASMA[((gap + 1.0 - k) * 2.0).min(3.0) as usize]);
-                }
-            }
         }
     }
 }

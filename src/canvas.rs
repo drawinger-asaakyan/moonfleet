@@ -201,7 +201,7 @@ fn split(px: &[Rgb]) -> (u8, Rgb, Rgb) {
 }
 
 /// Краски сцены. Всё нарисованное приводится к ним, поэтому полутонов и мыла нет.
-const PALETTE: [Rgb; 69] = [
+const PALETTE: [Rgb; 76] = [
     // Зарево.
     (10, 10, 22),
     (22, 18, 32),
@@ -284,6 +284,14 @@ const PALETTE: [Rgb; 69] = [
     (226, 178, 58),
     (90, 255, 150),
     (56, 54, 62),
+    // Варп, см. `render::rift`.
+    (255, 232, 255),
+    (255, 142, 220),
+    (226, 58, 184),
+    (154, 62, 226),
+    (94, 34, 166),
+    (54, 18, 100),
+    (28, 8, 54),
 ];
 
 const PHOSPHOR: [Rgb; 7] = [
@@ -358,6 +366,19 @@ pub fn octant(bits: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Фиолетовый нужен только варпу: остальной картинке он достаться не должен.
+    #[test]
+    fn warp_paints_steal_nothing() {
+        let (old, warp) = PALETTE.split_at(PALETTE.len() - 7);
+        assert_eq!(warp[0], (255, 232, 255));
+        let mut c = Canvas::default();
+        c.reset(PALETTE.len(), 1, (0, 0, 0));
+        c.px.copy_from_slice(&PALETTE);
+        c.quantize(false);
+        assert!(c.px[..old.len()].iter().all(|p| !warp.contains(p)));
+        assert_eq!(&c.px[old.len()..], warp);
+    }
 
     #[test]
     fn octants_match_unicode() {

@@ -652,6 +652,7 @@ impl Game {
             Fx::Warp { from, to, size } => {
                 self.effects.warp(from, to, size);
                 self.hear(Sound::Warp, to, 1.0);
+                self.shake_from(to, 1.7);
             }
             Fx::Say(text) => {
                 self.log.push((self.time, text));

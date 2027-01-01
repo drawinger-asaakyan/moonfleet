@@ -5,6 +5,8 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+mod rift;
+
 pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
 /// Записи сведены до предела, а пушки должны быть слышны поверх них.
@@ -56,7 +58,7 @@ impl Sound {
             Sound::Anvil => 0.7,
             Sound::Charge(time) => time.clamp(0.1, 3.0),
             Sound::Beam => 0.9,
-            Sound::Warp => 0.8,
+            Sound::Warp => rift::LENGTH,
         }
     }
 }
@@ -122,8 +124,11 @@ impl Mixer {
             return;
         }
         if self.voices.len() >= MAX_VOICES {
-            // Самый старый голос уже почти затих.
-            self.voices.remove(0);
+            // Уходит голос, которому осталось меньше всех: длинный прыжок пальба не обрывает.
+            let left = |v: &Voice| v.cue.sound.length() - v.t;
+            let last = (0..self.voices.len())
+                .min_by(|&a, &b| left(&self.voices[a]).total_cmp(&left(&self.voices[b])));
+            self.voices.remove(last.unwrap_or(0));
         }
         self.voices.push(Voice {
             cue,
@@ -151,9 +156,12 @@ impl Mixer {
             self.music_now += (self.music_goal - self.music_now) * dt * 5.0;
             let (mut left, mut right) = (0.0, 0.0);
             for v in &mut self.voices {
-                let s = v.sample(noise(&mut self.seed), dt) * v.cue.gain;
-                left += s * (1.0 - v.cue.pan).min(1.0);
-                right += s * (1.0 + v.cue.pan).min(1.0);
+                let [l, r] = match v.cue.sound {
+                    Sound::Warp => v.replay(rift::tape(), dt),
+                    _ => [v.sample(noise(&mut self.seed), dt); 2],
+                };
+                left += l * v.cue.gain * (1.0 - v.cue.pan).min(1.0);
+                right += r * v.cue.gain * (1.0 + v.cue.pan).min(1.0);
             }
             // Плавно, чтобы тяга не щёлкала.
             self.engine += (self.engine_goal - self.engine) * dt * 12.0;
@@ -194,6 +202,13 @@ impl Voice {
     fn muffled(&mut self, white: f32, cut: f32) -> f32 {
         self.low += (white - self.low) * cut.clamp(0.0, 1.0);
         self.low
+    }
+
+    /// Готовая запись вместо синтеза.
+    fn replay(&mut self, tape: &[[f32; 2]], dt: f32) -> [f32; 2] {
+        let at = (self.t * RATE as f32).round() as usize;
+        self.t += dt;
+        tape.get(at).copied().unwrap_or_default()
     }
 
     fn sample(&mut self, white: f32, dt: f32) -> f32 {
@@ -269,13 +284,8 @@ impl Voice {
                 let thump = (t * 52.0 * TAU).sin() * fade(7.0);
                 scream * 0.16 + crack * 0.8 + thump * 0.5
             }
-            Sound::Warp => {
-                // Сначала втягивает, потом хлопок.
-                let suck = (t / 0.22).min(1.0);
-                let tone = self.tone(if t < 0.22 { 120.0 + 900.0 * suck } else { 90.0 }, dt);
-                let pop = (-(t - 0.22).max(0.0) * 9.0).exp() * suck;
-                tone * 0.25 * pop + self.muffled(white, 0.08 + 0.25 * suck) * pop * 0.7
-            }
+            // Звучит из записи, см. `replay`.
+            Sound::Warp => 0.0,
         };
         out * end
     }
@@ -295,6 +305,8 @@ impl Audio {
     /// None: звуковой карты нет или она занята, игра идёт без звука.
     pub fn open(volume: f32) -> Option<Audio> {
         let device = output::open()?;
+        // Заранее, чтобы первый прыжок не заикнулся.
+        rift::tape();
         let mixer = Arc::new(Mutex::new(Mixer::new(volume)));
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, flag) = (mixer.clone(), stop.clone());
@@ -464,7 +476,7 @@ mod output;
 mod tests {
     use super::*;
 
-    const ALL: [Sound; 13] = [
+    const ALL: [Sound; 14] = [
         Sound::Shot(12.0),
         Sound::Shot(90.0),
         Sound::Hit,
@@ -478,6 +490,7 @@ mod tests {
         Sound::Click,
         Sound::Voice(140.0),
         Sound::Anvil,
+        Sound::Warp,
     ];
 
     fn loudness(out: &[i16]) -> f64 {
@@ -494,11 +507,40 @@ mod tests {
                 pan: 0.0,
                 gain: 1.0,
             });
-            let mut out = vec![0; RATE as usize * 6];
+            let mut out = vec![0; RATE as usize * 7];
             m.render(&mut out);
             assert!(loudness(&out[..2000]) > 60.0, "{sound:?} не слышно");
-            assert!(m.voices.is_empty() && loudness(&out[RATE as usize * 5..]) < 1.0);
+            assert!(m.voices.is_empty() && loudness(&out[RATE as usize * 6..]) < 1.0);
         }
+    }
+
+    #[test]
+    fn warp_inhales_strikes_low_and_survives_a_barrage() {
+        let tape = rift::tape();
+        assert!(tape
+            .iter()
+            .flatten()
+            .all(|s| s.is_finite() && s.abs() < 1.6));
+        let power = |from: f32, to: f32| {
+            let part = &tape[(from * RATE as f32) as usize..(to * RATE as f32) as usize];
+            part.iter().map(|s| s[0] * s[0]).sum::<f32>() / part.len() as f32
+        };
+        // Вдох тише удара, хвост тает, щелчка в конце нет.
+        let hit = power(rift::HIT, rift::HIT + 0.2);
+        assert!(hit > 4.0 * power(0.0, rift::HIT * 0.7) && hit > 10.0 * power(2.0, 2.4));
+        assert!(tape[tape.len() - 1].iter().all(|s| s.abs() < 1e-3));
+        // Стороны разные: звук широкий.
+        assert!(tape.iter().any(|s| (s[0] - s[1]).abs() > 0.3));
+
+        let mut m = Mixer::new(0.6);
+        let cue = |sound| Cue {
+            sound,
+            pan: 0.0,
+            gain: 1.0,
+        };
+        m.play(cue(Sound::Warp));
+        (0..100).for_each(|_| m.play(cue(Sound::Shot(12.0))));
+        assert!(m.voices.iter().any(|v| v.cue.sound == Sound::Warp));
     }
 
     #[test]

@@ -47,16 +47,17 @@ pub struct Beam {
     age: f64,
 }
 
-/// След прыжка: кольца на обоих концах.
+/// Варп-разлом: два конца прыжка. Рисует `render::rift`.
 pub struct Rift {
     pub from: Vec2,
     pub to: Vec2,
     pub size: f64,
+    /// Чтобы два прыжка не были одинаковы.
+    pub seed: u64,
     age: f64,
 }
 
 const BEAM_LIFE: f64 = 0.5;
-const RIFT_LIFE: f64 = 0.55;
 
 impl Beam {
     /// 1 в миг выстрела, 0 в конце.
@@ -66,8 +67,16 @@ impl Beam {
 }
 
 impl Rift {
-    pub fn freshness(&self) -> f64 {
-        1.0 - self.age / RIFT_LIFE
+    /// Сколько висят облака, с.
+    pub const LIFE: f64 = 2.2;
+
+    pub fn age(&self) -> f64 {
+        self.age
+    }
+    /// Куда прыгнули.
+    pub fn dir(&self) -> Vec2 {
+        let way = self.to - self.from;
+        way * (1.0 / way.len().max(1e-9))
     }
 }
 
@@ -142,28 +151,26 @@ impl Effects {
         self.beams.push(Beam { from, to, age: 0.0 });
     }
 
-    /// Прыжок: искры схлопываются там, где корабль исчез, и разлетаются там, где появился.
+    /// Прыжок: искры вихрем стягивает туда, где корабль исчез, и выбрасывает там, где появился.
     pub fn warp(&mut self, from: Vec2, to: Vec2, size: f64) {
-        let age = 0.0;
         self.rifts.push(Rift {
             from,
             to,
             size,
-            age,
+            seed: hash((from.x * 8.0) as u64 ^ (to.y * 8.0) as u64),
+            age: 0.0,
         });
-        for i in 0..70 {
+        for i in 0..130 {
             let turn = self.rng.range(0.0, std::f64::consts::TAU);
-            let (out, life) = (v2(1.0, 0.0).rotate(turn), self.rng.range(0.25, 0.9));
-            let speed = self.rng.range(0.4, 1.6) * size;
+            let (out, life) = (v2(1.0, 0.0).rotate(turn), self.rng.range(0.3, 1.3));
+            let speed = self.rng.range(0.4, 1.8) * size;
             if i % 2 == 0 {
-                self.spawn(from + out * size, out * -speed, life, Kind::Ether);
+                let swirl = out * -speed + out.perp() * (speed * 0.9);
+                let at = from + out * size * self.rng.range(0.9, 1.9);
+                self.spawn(at, swirl, life * 0.7, Kind::Ether);
             } else {
-                self.spawn(
-                    to + out * size * 0.3,
-                    out * (speed * 1.8),
-                    life,
-                    Kind::Ether,
-                );
+                let swirl = out * (speed * 1.7) - out.perp() * (speed * 0.6);
+                self.spawn(to + out * size * 0.4, swirl, life, Kind::Ether);
             }
         }
     }
@@ -275,6 +282,6 @@ impl Effects {
         self.beams.iter_mut().for_each(|b| b.age += DT);
         self.beams.retain(|b| b.age < BEAM_LIFE);
         self.rifts.iter_mut().for_each(|r| r.age += DT);
-        self.rifts.retain(|r| r.age < RIFT_LIFE);
+        self.rifts.retain(|r| r.age < Rift::LIFE);
     }
 }
