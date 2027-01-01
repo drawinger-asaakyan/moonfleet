@@ -6,6 +6,7 @@ use crate::input::Key;
 use crate::livery::{Livery, PARTS};
 use crate::save::{Slot, SLOTS};
 use crate::settings::{Settings, LOUDEST};
+use crate::update::{self, News};
 use crossterm::event::KeyCode;
 
 /// Зачем открыт список ячеек.
@@ -34,6 +35,8 @@ pub enum Page {
     Hangar,
     /// Тренировочный ангар: корабль, орудие, враги.
     Drill,
+    /// Об игре: версия и обновление.
+    About,
 }
 
 /// О чём меню просит игру.
@@ -65,6 +68,11 @@ pub enum Order {
     Bridge,
     /// Начать тренировку или сменить в ней мишени.
     Drill(Drill),
+    /// Узнать, нет ли новой версии.
+    CheckUpdate,
+    Update,
+    /// Закрыть игру и открыть обновлённую.
+    Restart,
     /// Обычная клавиша игры: звук, пиксели, зелёный экран.
     Press(Key),
 }
@@ -118,6 +126,8 @@ pub struct Menu {
     /// Названия орудий и врагов.
     pub arms: Vec<String>,
     pub foes: Vec<String>,
+    /// Что известно о новой версии.
+    pub news: News,
 }
 
 /// Напарник может прислать код вместе с сообщением, а не роман.
@@ -160,6 +170,7 @@ impl Menu {
             drilling: false,
             arms: Vec::new(),
             foes: Vec::new(),
+            news: News::Unknown,
         };
         menu.open(page);
         menu
@@ -246,6 +257,7 @@ impl Menu {
             Page::Controls => ("УПРАВЛЕНИЕ", 64),
             Page::Hangar => ("РАСКРАСКА", 46),
             Page::Drill => ("ТРЕНИРОВОЧНЫЙ АНГАР", 56),
+            Page::About => ("ОБ ИГРЕ", 62),
         };
         let mut lines = self.lines();
         if !self.note.is_empty() {
@@ -292,6 +304,7 @@ impl Menu {
                 add(&mut out, "Верфь".into(), true);
                 add(&mut out, "Тренировочный ангар".into(), true);
                 add(&mut out, "Настройки".into(), true);
+                add(&mut out, "Об игре".into(), true);
                 add(&mut out, "Выход".into(), true);
             }
             Page::Pause => {
@@ -305,6 +318,7 @@ impl Menu {
                 add(&mut out, "Мостик".into(), true);
                 add(&mut out, "Верфь".into(), true);
                 add(&mut out, "Настройки".into(), true);
+                add(&mut out, "Об игре".into(), true);
                 add(&mut out, "В главное меню".into(), true);
                 add(&mut out, "Выйти из игры".into(), true);
                 out.push(say(""));
@@ -465,6 +479,57 @@ impl Menu {
                 out.push(say(""));
                 out.push(say("Снаряды не кончаются. Кампания не тронута."));
             }
+            Page::About => {
+                out.push(say(&format!("MOONFLEET, версия {}", update::VERSION)));
+                out.push(say("Бои тяжёлых кораблей над безвоздушной луной."));
+                out.push(say("Бесплатный фанатский проект, вдохновлённый HighFleet"));
+                out.push(say("и Warhammer 40,000. С их авторами не связан."));
+                out.push(say(update::HOME));
+                out.push(say(""));
+                let mb = |bytes: &u64| *bytes as f64 / 1e6;
+                let (status, button) = match &self.news {
+                    News::Unknown => ("Новую версию ещё не искали.".into(), None),
+                    News::Checking => ("Ищу новую версию...".into(), None),
+                    News::Latest => ("У вас последняя версия.".into(), None),
+                    News::Found(v) => (
+                        format!("Вышла версия {v}."),
+                        Some(format!("Обновить до {v}")),
+                    ),
+                    News::Loading(v, n) => (
+                        format!("Скачиваю {v}: {:.1} МБ. Можно пока играть.", mb(n)),
+                        None,
+                    ),
+                    News::Installing(v) => (format!("Ставлю {v}..."), None),
+                    News::Ready(v, note) => {
+                        let wave = match self.pages[0].0 {
+                            Page::Pause if !self.drilling => " Прерванная волна начнётся заново.",
+                            _ => "",
+                        };
+                        let text =
+                            format!("Версия {v} установлена, осталось перезапустить. {note}{wave}");
+                        (text, Some("Перезапустить игру".into()))
+                    }
+                    News::Failed(why, v) => (
+                        format!("{why}."),
+                        v.map(|v| format!("Попробовать ещё раз: {v}")),
+                    ),
+                };
+                out.extend(crate::story::wrap(&status, 56).iter().map(|l| say(l)));
+                out.push(say(""));
+                let button = button.unwrap_or("Проверить обновления".into());
+                add(&mut out, button, !self.news.busy());
+                let auto = if self.settings.updates {
+                    "да"
+                } else {
+                    "нет"
+                };
+                add(
+                    &mut out,
+                    format!("{:<24}{auto}", "Проверять при запуске"),
+                    true,
+                );
+                add(&mut out, "Назад".into(), true);
+            }
             Page::Controls => {
                 out.extend(CONTROLS.iter().map(|l| say(l)));
                 add(&mut out, "Назад".into(), true);
@@ -561,6 +626,10 @@ impl Menu {
             self.choose(up);
             return None;
         }
+        if self.page() == Page::About && self.row() == 1 {
+            self.settings.updates = !self.settings.updates;
+            return Some(Order::Tune);
+        }
         if self.page() != Page::Settings {
             return None;
         }
@@ -638,7 +707,8 @@ impl Menu {
             (Page::Main, 5) | (Page::Pause, 3) => return Some(Order::Yard),
             (Page::Main, 6) => self.open(Page::Drill),
             (Page::Main, 7) | (Page::Pause, 4) => self.open(Page::Settings),
-            (Page::Main, _) | (Page::Pause, 6) => return Some(Order::Exit),
+            (Page::Main, 8) | (Page::Pause, 5) => self.open(Page::About),
+            (Page::Main, _) | (Page::Pause, 7) => return Some(Order::Exit),
             (Page::Pause, 0) => return Some(Order::Resume),
             (Page::Pause, 1) if self.drilling => self.open(Page::Drill),
             (Page::Drill, 0..=5) => return self.turn(true),
@@ -680,6 +750,14 @@ impl Menu {
                 self.settings.livery = Livery::default();
                 return Some(Order::Tune);
             }
+            (Page::About, 0) => {
+                return Some(match self.news {
+                    News::Found(_) | News::Failed(_, Some(_)) => Order::Update,
+                    News::Ready(..) => Order::Restart,
+                    _ => Order::CheckUpdate,
+                })
+            }
+            (Page::About, 1) => return self.turn(true),
             (Page::Settings, 8) => self.open(Page::Controls),
             (Page::Settings, 0..=7) => {
                 // Щелчком громкость идёт по кругу, иначе мышью её не убавить.
@@ -695,6 +773,27 @@ impl Menu {
         }
         None
     }
+}
+
+/// Две строки уведомления в углу. `None`: говорить не о чем.
+pub fn notice(news: &News) -> Option<[String; 2]> {
+    Some(match news {
+        News::Found(v) => [format!("Вышла версия {v}"), "Обновить: «Об игре»".into()],
+        News::Loading(v, n) => [
+            format!("Скачиваю версию {v}"),
+            format!("{:.1} МБ, можно играть", *n as f64 / 1e6),
+        ],
+        News::Installing(v) => [format!("Ставлю версию {v}"), "Ещё пара секунд".into()],
+        News::Ready(v, _) => [
+            format!("Версия {v} установлена"),
+            "Перезапуск: «Об игре»".into(),
+        ],
+        News::Failed(_, Some(v)) => [
+            format!("Версия {v} не установилась"),
+            "Подробнее: «Об игре»".into(),
+        ],
+        _ => return None,
+    })
 }
 
 fn order(why: Why, slot: usize) -> Order {
@@ -897,6 +996,40 @@ mod tests {
     }
 
     #[test]
+    fn about_page_leads_through_the_update() {
+        let v = update::Version::parse("9.8.7").unwrap();
+        let mut m = menu(Page::Main, std::array::from_fn(|_| Slot::Empty));
+        m.select(8);
+        assert_eq!((enter(&mut m), m.page()), (None, Page::About));
+        assert_eq!((m.chosen(), enter(&mut m)), (0, Some(Order::CheckUpdate)));
+        for (news, order) in [
+            (News::Checking, None),
+            (News::Found(v), Some(Order::Update)),
+            (News::Loading(v, 5), None),
+            (News::Installing(v), None),
+            (
+                News::Failed("нет сети".into(), Some(v)),
+                Some(Order::Update),
+            ),
+            (
+                News::Failed("нет сети".into(), None),
+                Some(Order::CheckUpdate),
+            ),
+            (News::Ready(v, String::new()), Some(Order::Restart)),
+        ] {
+            m.news = news.clone();
+            assert_eq!(enter(&mut m), order, "{news:?}");
+        }
+        m.select(1);
+        assert_eq!(
+            (enter(&mut m), m.settings.updates),
+            (Some(Order::Tune), false)
+        );
+        assert_eq!(notice(&News::Latest), None);
+        assert_eq!(notice(&News::Failed("нет сети".into(), None)), None);
+    }
+
+    #[test]
     fn every_page_fits_its_frame() {
         let long = Slot::Ready {
             save: Save::new(
@@ -919,6 +1052,7 @@ mod tests {
             Page::Settings,
             Page::Controls,
             Page::Hangar,
+            Page::About,
         ] {
             let mut m = menu(page, [long.clone(), long.clone(), long.clone()]);
             m.current = Some(0);
@@ -928,6 +1062,11 @@ mod tests {
             };
             m.note = "Порт занят, игра уже создана в другом окне".into();
             m.field = "x".repeat(200);
+            m.news = News::Ready(
+                update::Version::parse("100.100.100").unwrap(),
+                "Ваш config.toml новой версии не подошёл и отложен рядом, со словом old в имени."
+                    .into(),
+            );
             m.ships = vec!["Ракетоносец «Зарница»".into()];
             m.settings.livery.stripe = 2;
             m.track = Some("Очень длинное название дорожки из файла".into());

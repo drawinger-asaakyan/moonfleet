@@ -96,9 +96,9 @@ while time.time()-t<14 and not hit:
 shot('drill-cut'); key('e',0); check('луч разрубил мишень',hit); show('ангар',True)
 mouse(70,12,0,1); time.sleep(.2); tap('x'); time.sleep(.12); shot('drill-warp'); check('катушка разряжена',any(re.search(r'ВАРП +░',text()) or time.sleep(.1) for _ in range(10)))
 tap('t'); check('выбор мишеней из боя',wait('Применить',2)); tap('\x1b'); time.sleep(.2); check('меню ангара','Корабль и мишени' in text()); time.sleep(.2)
-for _ in range(5): tap('s'); time.sleep(.1)
+for _ in range(6): tap('s'); time.sleep(.1)
 tap('\r'); check('из ангара в меню',wait('ГЛАВНОЕ МЕНЮ',3)); check('тренировка не сохранялась',not os.path.exists(SAVE)); time.sleep(.3)
-tap('w') # выход
+tap('w'); time.sleep(.1); tap('w'); time.sleep(.1); tap('\r'); check('об игре',wait('MOONFLEET, версия',2)); tap('\x1b'); time.sleep(.2) # выход, об игре
 tap('w'); time.sleep(.1); tap('\r'); check('настройки',wait('Зелёный экран',2)); tap('a'); time.sleep(.3); check('громкость убавилась','10%' in text()); tap('\x1b'); time.sleep(.2)
 for _ in range(5): tap('w'); time.sleep(.1)
 tap('\r'); check('выбор ячейки',wait('НОВАЯ ИГРА',2) and '3  пусто' in text()); tap('\r')
@@ -119,7 +119,7 @@ tap('s'); time.sleep(.2); tap('\r'); time.sleep(.5); tap('F1'); check('меню 
 S2=CFG.replace('.toml','.save-2.toml'); check('копия в ячейке 2',wait('Сохранено в ячейку 2',2) and os.path.exists(S2)); shot('slots')
 tap('\x1b'); time.sleep(.2); tap('\x1b'); time.sleep(.5); tap('\x1b'); check('волна 2 идёт',wait('ВОЛНА 2',12))
 tap('\x1b'); wait('ПАУЗА',2); time.sleep(.2)
-for _ in range(5): tap('s'); time.sleep(.1)
+for _ in range(6): tap('s'); time.sleep(.1)
 tap('\r'); check('в главное меню',wait('ГЛАВНОЕ МЕНЮ',3)); time.sleep(.3)
 tap('\r'); check('продолжить: кузня, трофеи 10',wait('КУЗНЯ',3) and 'ТРОФЕИ 10' in text()); ctrl_c()
 open(SAVE,'w',encoding='utf8').write('мусор')

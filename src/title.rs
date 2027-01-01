@@ -4,7 +4,7 @@ use crate::canvas::{blend_cell, density, mix, scale};
 use crate::config::Pixels;
 use crate::effects::hash;
 use crate::game::Game;
-use crate::menu::{Menu, Page};
+use crate::menu::{self, Menu, Page};
 use crate::render::{Fitting, MIN_SIZE};
 use crate::scenes::{green, resample, Area, Face};
 use crate::screen::{Buffer, Cell, Rgb};
@@ -266,6 +266,13 @@ impl Title {
             };
             self.fitting.draw(game, menu.ship, inside, b);
         }
+        if let (Some(at), Some(lines)) = (notice_area(menu, b.w, &at), menu::notice(&menu.news)) {
+            let (x, y) = (at.x as i64, at.y as i64);
+            ui::frame(b, (x, y, at.w as i64, at.h as i64), game.mono);
+            ui::plate(b, x + (at.w as i64 - 12) / 2, y, "ОБНОВЛЕНИЕ", game.mono);
+            b.text(x + 2, y + 1, &lines[0], HIGH);
+            b.text(x + 2, y + 2, &lines[1], MID);
+        }
         let help = match menu.page() {
             Page::Hangar => "Стрелки или W/S выбор │ A/D изменить │ Esc назад",
             Page::Settings => "Стрелки или W/S выбор │ A/D изменить │ Esc назад",
@@ -327,6 +334,26 @@ fn place(menu: &Menu, (w, h): (usize, usize), playing: bool) -> Place {
         h: h - 1 - top.max(1),
     });
     Place { area, gap, show }
+}
+
+/// Уведомление о новой версии: правый верхний угол, если там ничего не открыто.
+fn notice_area(menu: &Menu, wide: usize, place: &Place) -> Option<Area> {
+    let lines = menu::notice(&menu.news).filter(|_| menu.page() != Page::About)?;
+    let w = lines.iter().map(|l| l.chars().count()).max()? + 4;
+    let (x, y, h) = (wide.checked_sub(w + 1)?, 1, 4);
+    let covers = |a: &Area| a.x + a.w > x && a.y < y + h;
+    let free = !covers(&place.area) && !place.show.as_ref().is_some_and(covers);
+    free.then_some(Area { x, y, w, h })
+}
+
+/// Мышь на уведомлении.
+pub fn on_notice(menu: &Menu, view: (usize, usize), aim: (u16, u16), playing: bool) -> bool {
+    if view.0 < MIN_SIZE.0 || view.1 < MIN_SIZE.1 {
+        return false;
+    }
+    let (x, y) = (aim.0 as usize, aim.1 as usize);
+    notice_area(menu, view.0, &place(menu, view, playing))
+        .is_some_and(|a| (a.x..a.x + a.w).contains(&x) && (a.y..a.y + a.h).contains(&y))
 }
 
 /// Какая строка под мышью.

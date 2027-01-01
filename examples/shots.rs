@@ -19,6 +19,7 @@ use moonfleet::settings::Settings;
 use moonfleet::ship::Design;
 use moonfleet::story::{self, Talk, Who};
 use moonfleet::title::Title;
+use moonfleet::update::{News, Version};
 use moonfleet::vec2::v2;
 use std::io::Write;
 use std::time::{Instant, SystemTime};
@@ -277,6 +278,9 @@ fn menus(dir: &str, big: (usize, usize)) -> String {
         ("menu_hangar", Page::Hangar, big, Pixels::Octant),
         ("menu_hangar_small", Page::Hangar, small, Pixels::Octant),
         ("menu_pause", Page::Pause, big, Pixels::Octant),
+        ("menu_about", Page::About, small, Pixels::Octant),
+        ("menu_notice", Page::Main, small, Pixels::Octant),
+        ("menu_notice_pause", Page::Pause, small, Pixels::Octant),
     ] {
         let mut game = Game::new(cfg.clone(), view);
         game.pixels = pixels;
@@ -293,6 +297,9 @@ fn menus(dir: &str, big: (usize, usize)) -> String {
             menu.settings.livery = game.livery;
         }
         menu.track = Some("Meet Matt Stryker".into());
+        if name.contains("about") || name.contains("notice") {
+            menu.news = Version::parse("1.2.0").map_or(News::Unknown, News::Found);
+        }
         menu.code = Code::Ready {
             code: "0123456789ABCDEFGHJKMNPQ".into(),
             strict: false,

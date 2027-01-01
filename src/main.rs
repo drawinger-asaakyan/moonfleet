@@ -24,6 +24,7 @@ use moonfleet::screen::{Buffer, Printer};
 use moonfleet::settings::{self, Settings};
 use moonfleet::title::{self, Title};
 use moonfleet::ui;
+use moonfleet::update::{self, Updater};
 use moonfleet::wire::{self, Session, Trouble};
 use moonfleet::yard;
 use std::io::{self, Write};
@@ -44,7 +45,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let result = start(args);
+    if args.check {
+        // Так обновление пробует новую игру: запускается ли она и подходят ли ей настройки.
+        return match Config::load(args.config) {
+            Ok(_) => {
+                println!("{}", update::VERSION);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("moonfleet: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let result = start(args).and_then(|again| again.map_or(Ok(()), relaunch));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -72,6 +86,7 @@ struct Args {
     mode: Mode,
     port: u16,
     trouble: Trouble,
+    check: bool,
 }
 
 const USAGE: &str = "Запуск:
@@ -82,6 +97,7 @@ const USAGE: &str = "Запуск:
                            то же через интернет, по кодам
 Дополнительно:
   --config ФАЙЛ            другой файл настроек и своя кампания
+  --check                  проверить настройки и показать версию
   --port ЧИСЛО             другой порт у создателя, обычно 7777
   --net-test delay=150,jitter=30,loss=5,cut=20-35
                            нарочно плохая связь: мс, %, секунды от запуска";
@@ -92,6 +108,7 @@ fn parse_args() -> Result<Args, String> {
         mode: Mode::Solo,
         port: net::PORT,
         trouble: Trouble::default(),
+        check: false,
     };
     let (mut port, mut internet) = (net::PORT, false);
     let mut rest = std::env::args_os().skip(1).peekable();
@@ -104,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
                 let address = rest.next_if(|v| !v.to_string_lossy().starts_with("--"));
                 args.mode = Mode::Join(text(address));
             }
+            Some("--check") => args.check = true,
             Some("--internet") => internet = true,
             Some("--port") => {
                 let number = text(rest.next()).and_then(|v| v.parse().ok());
@@ -131,7 +149,23 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-fn start(args: Args) -> Result<(), String> {
+/// Открывает обновлённую игру с теми же параметрами.
+fn relaunch(exe: PathBuf) -> Result<(), String> {
+    let mut next = std::process::Command::new(exe);
+    next.args(std::env::args_os().skip(1));
+    let fail = |e: io::Error| format!("обновлённая игра не открылась, запустите её сами: {e}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(fail(next.exec()))
+    }
+    // Ждём её конца, иначе терминал решит, что игра закрыта.
+    #[cfg(not(unix))]
+    next.status().map(|_| ()).map_err(fail)
+}
+
+/// Путь в ответе: игра обновилась и просит открыть её заново.
+fn start(args: Args) -> Result<Option<PathBuf>, String> {
     let (cfg, text) = Config::load_text(args.config.clone())?;
     let session = match args.mode {
         Mode::Solo => None,
@@ -355,6 +389,9 @@ struct App {
     held: bool,
     /// Пауза ещё в пути от создателя: снять, когда придёт.
     release: Option<Instant>,
+    updater: Updater,
+    /// После выхода открыть обновлённую игру.
+    restart: bool,
     /// Идёт ли бой, стоит ли игра из-за связи и с какого мига это так.
     screen: (bool, bool),
     scene: Instant,
@@ -417,9 +454,14 @@ impl App {
             door: None,
             held: false,
             release: None,
+            updater: Updater::new(),
+            restart: false,
             screen: (false, false),
             scene: Instant::now(),
         };
+        if app.settings.updates {
+            app.updater.check();
+        }
         app.renew();
         app
     }
@@ -500,6 +542,7 @@ impl App {
         menu.arms = self.cfg.weapons.iter().map(|w| w.name.clone()).collect();
         menu.foes = self.cfg.enemies.iter().map(|e| e.name.clone()).collect();
         menu.drilling = self.game.drill.is_some();
+        menu.news = self.updater.news.clone();
         // В бою корабль могли сменить клавишей.
         menu.drill = self.game.drill.as_ref().map_or(self.drill, |s| s.drill);
         self.menu = Some(menu);
@@ -812,6 +855,18 @@ impl App {
                 }
                 Ok(())
             }
+            Order::CheckUpdate => {
+                self.updater.check();
+                Ok(())
+            }
+            Order::Update => {
+                self.updater.install();
+                Ok(())
+            }
+            Order::Restart => {
+                (self.restart, self.game.quit) = (true, true);
+                Ok(())
+            }
             Order::Press(key) => {
                 self.game.press(key);
                 Ok(())
@@ -1007,6 +1062,10 @@ impl App {
             self.after_dock(was, None);
             return true;
         }
+        if down && title::on_notice(menu, self.game.view, self.game.aim, self.playing) {
+            menu.open(Page::About);
+            return true;
+        }
         let was = menu.chosen();
         let row = title::row_at(menu, self.game.view, self.game.aim, self.playing);
         menu.hover(row);
@@ -1037,6 +1096,10 @@ impl App {
     /// Время идёт: бой, сеть или картинка меню.
     fn tick(&mut self, ticks: u32, cmd: Command) {
         self.check_door();
+        self.updater.poll();
+        if let Some(menu) = &mut self.menu {
+            menu.news = self.updater.news.clone();
+        }
         if self.film.as_ref().is_some_and(Film::over) {
             self.curtain();
         }
@@ -1135,7 +1198,7 @@ impl App {
     }
 }
 
-fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
+fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<Option<PathBuf>> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -1145,7 +1208,7 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
     let _timer = FineTimer::new();
     let releases = enable_releases();
     if !releases && !confirm_fallback()? {
-        return Ok(());
+        return Ok(None);
     }
 
     let (w, h) = terminal::size()?;
@@ -1260,7 +1323,7 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
     if let Some(s) = &mut app.session {
         s.close();
     }
-    Ok(())
+    Ok(app.updater.exe.take().filter(|_| app.restart))
 }
 
 /// Записывает кампанию, когда она продвинулась: одиночную и совместную в разные файлы.

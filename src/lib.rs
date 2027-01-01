@@ -39,6 +39,7 @@ pub mod story;
 pub mod terrain;
 pub mod title;
 pub mod ui;
+pub mod update;
 pub mod vec2;
 pub mod warp;
 pub mod wire;
