@@ -5,14 +5,13 @@ on:
 permissions:
   contents: write
 jobs:
-  release:
+  build:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: Инструменты
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+          rustup toolchain install
           rustup target add x86_64-pc-windows-gnu
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64
@@ -27,6 +26,34 @@ jobs:
         run: |
           python3 tools/pack.py
           sha256sum moonfleet-windows.zip moonfleet-linux.tar.gz | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moonfleet
+          path: |
+            moonfleet-windows.zip
+            moonfleet-linux.tar.gz
+            SHA256SUMS.txt
+  windows:
+    name: Запуск в Windows
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: moonfleet
+      - name: Игра из архива открывается
+        shell: bash
+        run: |
+          /c/Windows/System32/tar.exe -xf moonfleet-windows.zip
+          ./moonfleet/moonfleet.exe --help | grep "главное меню"
+  release:
+    needs: [build, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: moonfleet
       - name: Выложить
         env:
           GH_TOKEN: ${{ github.token }}
