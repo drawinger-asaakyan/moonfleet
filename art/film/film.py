@@ -1,6 +1,7 @@
 """Ролик в духе OVA восьмидесятых. Кадры нарисовал ChatGPT (cels), движение, плёнка и титры отсюда.
-python film.py КАДРЫ_ИГРЫ МУЗЫКА.wav ВЫХОД.mp4 [снимки: номера тактов через запятую]"""
-import sys, subprocess, pathlib
+python film.py КАДРЫ_ИГРЫ МУЗЫКА.wav ВЫХОД.mp4 [снимки: номера тактов через запятую]
+Для вступления в игре: python film.py КАДРЫ_ИГРЫ МУЗЫКА.wav игра, без шума кассеты и с отдельными субтитрами."""
+import os, sys, subprocess, pathlib
 from multiprocessing import Pool
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -8,6 +9,7 @@ from scipy import ndimage as nd
 HERE = pathlib.Path(__file__).resolve().parent
 GAME = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
 W, H, FPS = 960, 720, 24
+CLEAN = len(sys.argv) > 3 and sys.argv[3] == 'игра' or 'FILM_CLEAN' in os.environ
 BAR = 240 / 132; BARS = 19; TOTAL = int(BAR * BARS * FPS)
 F = 'C:/Windows/Fonts/'
 font = lambda n, s: ImageFont.truetype(F + n, s)
@@ -67,6 +69,17 @@ def game(n, zoom=1., cx=.5, cy=.5):
     a = arr(im.resize((W, H), Image.BOX if zoom == 1 else Image.NEAREST, box=(x, y, x + w, y + h)))
     return a * (1 - .28 * (np.arange(H) % 4 > 1))[:, None, None] * 1.15      # строки кинескопа
 
+def logo(img, wide, y, a, sweep):
+    "Логотип шириной wide экрана, непрозрачность a; sweep от 0 до 1: по буквам бежит блик."
+    lg = cel('logo'); z = W * wide / lg.width
+    l = lg.resize((int(lg.width * z), int(lg.height * z)), Image.LANCZOS); lay = Image.new('RGB', (W, H)); lay.paste(l, ((W - l.width) // 2, int(H * y) - l.height // 2)); c = arr(lay)
+    key = np.clip(c.max(2, keepdims=True) * 2.2, 0, 1)
+    # Чёрная полоса горизонта внутри букв не должна просвечивать.
+    key = nd.grey_closing(key[..., 0], (13, 1))[..., None]
+    img = img * (1 - key * a) + c * a
+    if 0 < sweep < 1: img += (np.exp(-((xx - .45 * yy + 400 - 1500 * sweep) / 38) ** 2) * (c.max(2) > .25) * .75 * a)[..., None]
+    return img
+
 def scene(f):
     b = f / FPS / BAR; rng = np.random.default_rng(f // 2); hold = lambda k: f // k
     sub = None; grain = 1.
@@ -104,14 +117,7 @@ def scene(f):
     elif b < 7:                                                # заставка с логотипом
         u = (b - 5) / 2; _, city = ship_layers()
         img = cam(city, .55, .32 - .1 * u, 1.3) * .5
-        lg = cel('logo'); z = (W * .97 / lg.width) * (1 + 2.2 * (1 - ease(u * 7)) ** 2)
-        l = lg.resize((int(lg.width * z), int(lg.height * z)), Image.LANCZOS); lay = Image.new('RGB', (W, H)); lay.paste(l, ((W - l.width) // 2, int(H * .47) - l.height // 2)); a = arr(lay)
-        key = np.clip(a.max(2, keepdims=True) * 2.2, 0, 1)
-        # Чёрная полоса горизонта внутри букв не должна просвечивать.
-        key = nd.grey_closing(key[..., 0], (13, 1))[..., None]
-        img = img * (1 - key) + a
-        sweep = -200 + 1500 * ((u - .3) / .35)
-        if .3 < u < .65: img += (np.exp(-((xx - .45 * yy - sweep + 200) / 38) ** 2) * (a.max(2) > .25) * .75)[..., None]
+        img = logo(img, .97 * (1 + 2.2 * (1 - ease(u * 7)) ** 2), .47, 1, (u - .3) / .35)
         img += max(0, 1 - u * 9) * .9
     elif b < 9:                                                # капитан
         u = (b - 7) / 2; i = 0 if b < 7.5 else 1 if b < 7.62 else (2, 3)[hold(5) % 2]
@@ -161,7 +167,7 @@ def scene(f):
         img *= min(1, (b - 15) * 3) * (1 - ease((b - 17.6) / .4))
         if .1 < u < .5: sub = 'Мы ещё полетаем, правда?'
         a = ease((u - .5) * 6) * (1 - ease((b - 17.6) / .3))
-        if a > 0: img = text(img, 'moonfleet', 96, 58, (255, 244, 225), 'georgiab.ttf', a)
+        if a > 0: img = logo(img, .68, .19, a, (u - .62) / .16)
     else:                                                      # кассета кончилась
         img = np.zeros((H, W, 3), np.float32); img[:] = (.02, .05, .62); d = Image.new('RGB', (W, H)); ImageDraw.Draw(d).text((70, 60), 'СТОП ■', (255, 255, 255), font('consolab.ttf', 54)); img = np.maximum(img, arr(d))
         if b < 18.15: img = np.repeat(np.random.default_rng(f).random((H, W // 8, 1)).astype(np.float32) * .6, 8, 1).repeat(3, 2)
@@ -172,6 +178,7 @@ def film(img, f, k):
     "Плёнка: ореол, дрожание в окне, зерно, пылинки, выцветшие краски."
     rng = np.random.default_rng(1000 + f); img = np.clip(img, 0, 1.3)
     hi = np.clip(img - .62, 0, 1); img = img + nd.gaussian_filter(hi, (11, 11, 0)) * .75 * k * np.array((1.15, .95, .85), np.float32)
+    if CLEAN: return np.clip(img, 0, 1)                        # шум терминалу не по силам
     j = np.random.default_rng(f // 2).normal(size=2) * .7 * k; img = nd.shift(img, (j[0], j[1], 0), order=1, mode='nearest')
     g = nd.gaussian_filter(rng.normal(size=(H // 2, W // 2)).astype(np.float32), .6).repeat(2, 0).repeat(2, 1); img = img + g[..., None] * .032 * k
     for _ in range(rng.poisson(.5 * k)):
@@ -204,9 +211,37 @@ def frame(f):
     if sub: img = text(img, sub, 612, 46 if sub.isupper() else 40)
     im = Image.fromarray((vhs(img, f) * 255).astype(np.uint8))
     return im.resize((1440, 1080), Image.BICUBIC)
+def small(f):
+    "Кадр для игры: 320x240, без субтитров, помехи только на стыках с кассетой."
+    import io
+    img, sub = scene(f); b = f / FPS / BAR
+    img = vhs(img, f) if b < 1.06 or b > 18 else np.clip(img, 0, 1)
+    im = Image.fromarray((img * 255).astype(np.uint8)).resize((320, 240), Image.LANCZOS).filter(ImageFilter.UnsharpMask(.8, 60, 0))
+    out = io.BytesIO(); im.save(out, 'JPEG', quality=58, optimize=True, subsampling=2)
+    return out.getvalue(), sub
+
+def for_game(music):
+    "assets/film.bin: число кадров, длины (0: как прошлый), сами кадры. film.txt: субтитры."
+    import imageio_ffmpeg, struct
+    assets = HERE.parents[1] / 'assets'
+    os.environ['FILM_CLEAN'] = '1'
+    with Pool(8) as p: all_ = p.map(small, range(TOTAL), chunksize=8)
+    jpg = [b'' if i and a[0] == all_[i - 1][0] else a[0] for i, a in enumerate(all_)]
+    (assets / 'film.bin').write_bytes(struct.pack(f'<{TOTAL + 1}I', TOTAL, *map(len, jpg)) + b''.join(jpg))
+    subs, start = [], 0
+    for i in range(1, TOTAL + 1):
+        if i == TOTAL or all_[i][1] != all_[start][1]:
+            if all_[start][1]: subs.append(f'{start} {i} {all_[start][1]}')
+            start = i
+    (assets / 'film.txt').write_text('\n'.join(subs) + '\n', 'utf8', newline='\n')
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-loglevel', 'error', '-i', music, '-c:a', 'libmp3lame', '-b:a', '160k', '-map_metadata', '-1', '-write_xing', '1', str(assets / 'film.mp3')], check=True)
+    print(TOTAL, 'кадров, повторов', jpg.count(b''), *(f'{f.name} {f.stat().st_size / 1e6:.2f} МБ' for f in assets.glob('film.*')))
+    print('\n'.join(subs))
+
 def raw(f): return frame(f).tobytes()
 
 if __name__ == '__main__':
+    if CLEAN: for_game(sys.argv[2]); sys.exit()
     if len(sys.argv) > 4:                                      # только снимки
         fs = [int(float(x) * BAR * FPS) for x in sys.argv[4].split(',')]; S = Image.new('RGB', (4 * 480, -(-len(fs) // 4) * 360))
         with Pool(8) as p:

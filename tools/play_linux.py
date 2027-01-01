@@ -1,4 +1,4 @@
-"""Живая проверка игры под Linux, около 30 с: python3 tools/play_linux.py [ИГРА] [ПАПКА для снимков]
+"""Живая проверка игры под Linux, около 45 с: python3 tools/play_linux.py [ИГРА] [ПАПКА для снимков]
 Изображает терминал (с протоколом клавиш kitty и без него), нажимает клавиши, читает экран
 и слушает звуковой сервер. Искать `!!`. Своих сохранений игрока не трогает."""
 import array, ctypes as C, fcntl, math, os, pathlib, pty, re, select, struct, subprocess, sys
@@ -184,9 +184,13 @@ def modern():
     (tools / 'wl-paste').chmod(0o755)
     silence = loudness(.5)
     g = Game('kitty', True, str(tools))
-    time.sleep(1)
+    check('ролик, подсказка', g.wait('Любая клавиша: пропустить'))
+    check('субтитр', g.wait('Далёкая луна', 6))
+    film = loudness(.5)
+    check(f'ролик слышно: {film}', film and film > 300)
+    g.shot('film')
     g.tap('1')
-    check('главное меню', g.wait('ГЛАВНОЕ МЕНЮ'))
+    check('главное меню, ролик пропущен', g.wait('ГЛАВНОЕ МЕНЮ', 1))
     check('терминал попросили об отпусканиях', re.search(rb'\x1b\[>\d+u', g.seen))
     check('сразу включены мелкие пиксели', re.search('[\U0001CD00-\U0001CDE5]', g.text()))
     time.sleep(.5)
@@ -255,6 +259,23 @@ def plain():
     check('кампания сохранилась', save.exists() and 'wave = 1' in save.read_text('utf8'))
 
 
+def film():
+    print('=== ролик до конца, потом без него')
+    g = Game('film', True, silent=True)
+    began = time.time()
+    for text, at in ('Далёкая луна', 3.1), ('РАЗРУБИТЬ ИХ', 13.7), ('Мы ещё полетаем', 27.8), ('ГЛАВНОЕ МЕНЮ', 34.5):
+        ok, late = g.wait(text, 15), time.time() - began - at
+        check(f'{text}: позже расчёта на {late:.2f} с', ok and -.1 < late < .7)
+    g.quit()
+    text = g.cfg.with_suffix('.settings.toml')
+    text.write_text('intro = false\n', 'utf8')
+    g = Game('film2', True, silent=True, args=('--config', str(g.cfg)))
+    time.sleep(1)
+    check('выключен: заставка вместо ролика', 'пропустить' not in g.text() and 'ГЛАВНОЕ МЕНЮ' not in g.text())
+    check('потом меню', g.wait('ГЛАВНОЕ МЕНЮ', 5))
+    g.quit()
+
+
 def pair():
     print('=== двое на одном компьютере')
     host = Game('host', True, silent=True, args=('--host', '--port', '7791'))
@@ -272,11 +293,11 @@ def pair():
 
 
 if len(sys.argv) > 3:
-    {'modern': modern, 'plain': plain, 'pair': pair}[sys.argv[3]]()
+    {'modern': modern, 'plain': plain, 'pair': pair, 'film': film}[sys.argv[3]]()
     sys.exit(bad > 0)
 # Все части сразу. Звук только у первой, поэтому громкость ей никто не портит.
 parts = [subprocess.Popen([sys.executable, __file__, EXE, str(TMP), part], stdout=subprocess.PIPE, text=True)
-         for part in ('modern', 'plain', 'pair')]
+         for part in ('modern', 'plain', 'pair', 'film')]
 for part in parts:
     print(part.communicate()[0], end='')
 bad = sum(part.returncode != 0 for part in parts)

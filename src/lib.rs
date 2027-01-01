@@ -13,6 +13,7 @@ pub mod dock;
 pub mod drill;
 pub mod effects;
 pub mod enemy;
+pub mod film;
 pub mod forge;
 pub mod fx;
 pub mod game;

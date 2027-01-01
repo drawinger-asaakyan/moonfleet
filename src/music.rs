@@ -11,7 +11,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatReader, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 /// Что происходит на экране: у каждого настроения свои дорожки.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -200,7 +200,11 @@ struct Mp3 {
 
 impl Mp3 {
     fn open(path: &Path) -> Option<Mp3> {
-        let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+        Mp3::read(Box::new(File::open(path).ok()?))
+    }
+
+    fn read(source: Box<dyn MediaSource>) -> Option<Mp3> {
+        let stream = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
         hint.with_extension("mp3");
         let reader = symphonia::default::get_probe()
@@ -278,6 +282,11 @@ impl Source for Mp3 {
         };
         Some([side(0), side(1)])
     }
+}
+
+/// Запись mp3, вшитая в игру.
+pub fn embedded(bytes: &'static [u8]) -> Option<impl Source> {
+    Mp3::read(Box::new(std::io::Cursor::new(bytes)))
 }
 
 /// Сколько секунд в файле, его средняя и наибольшая громкость: для подбора уровня.

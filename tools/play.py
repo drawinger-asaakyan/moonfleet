@@ -71,7 +71,8 @@ def start():
     global p
     p=subprocess.Popen([exe,'--config',CFG]); time.sleep(1.2); tap('1'); return wait('ГЛАВНОЕ МЕНЮ',4)
 def check(what,ok): log.write(f'{"" if ok else "!! "}{what}: {bool(ok)}\n'); log.flush()
-time.sleep(1.2); tap('1'); check('главное меню',wait('ГЛАВНОЕ МЕНЮ',4)); time.sleep(.5); shot('menu')
+check('ролик, подсказка',wait('Любая клавиша: пропустить',4)); check('субтитр',wait('Далёкая луна',6)); a=time.time(); time.sleep(1); shot('film'); check('второй субтитр',wait('проснись!',6)); a=time.time()-a
+check(f'ролик не отстаёт: {a:.2f} с вместо 4.17',abs(a-4.17)<.35); shot('film2'); tap('1'); check('главное меню, ролик пропущен',wait('ГЛАВНОЕ МЕНЮ',1)); time.sleep(.5); shot('menu')
 check('играет музыка','♪' in screen()[44])
 tap('s'); tap('s'); time.sleep(.1); tap('\r'); check('мостик',wait('Esc: уйти',2)); time.sleep(.3); shot('deck') # вниз: вдвоём, мостик
 key('d',1); ok=wait('КАССИАН',3); key('d',0); check('дошёл до капитана',ok); tap('e'); check('капитан здоровается',wait('магос-навигатор',2)); time.sleep(.5); shot('deck-talk')

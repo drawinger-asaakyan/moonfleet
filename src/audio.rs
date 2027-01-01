@@ -1,5 +1,6 @@
 //! Звук: эффекты синтезируются на ходу, музыку подаёт `music`.
 
+use crate::film::Tape;
 use crate::music::{lock, Ring};
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,8 @@ pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
 /// Записи сведены до предела, а пушки должны быть слышны поверх них.
 const MUSIC_LEVEL: f32 = 0.25;
+/// Ролик звучит один, поэтому громче.
+const FILM_LEVEL: f32 = 0.7;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Sound {
@@ -91,6 +94,8 @@ pub struct Mixer {
     music: Option<Ring>,
     music_goal: f32,
     music_now: f32,
+    /// Звук ролика и сколько уже сыграно. Музыка пока стоит на месте.
+    film: Option<(Tape, usize)>,
 }
 
 impl Mixer {
@@ -107,11 +112,21 @@ impl Mixer {
             music: None,
             music_goal: 0.0,
             music_now: 0.0,
+            film: None,
         }
     }
 
     pub fn connect(&mut self, ring: Ring) {
         self.music = Some(ring);
+    }
+
+    pub fn film(&mut self, tape: Option<Tape>) {
+        self.film = tape.map(|t| (t, 0));
+        // После ролика музыка вступает плавно.
+        self.music_now = match self.film {
+            Some(_) => self.music_goal,
+            None => 0.0,
+        };
     }
 
     /// Громкость музыки и эффектов от 0 до 1. Музыка меняется плавно.
@@ -151,7 +166,14 @@ impl Mixer {
         let mut music = music.as_ref().map(|ring| lock(ring));
         for frame in out.as_chunks_mut::<2>().0 {
             // Нет готового куска: тишина, игра файлы не ждёт.
-            let tune = music.as_mut().and_then(|m| m.pop_front());
+            let tune = match &mut self.film {
+                Some((tape, at)) => {
+                    *at += 1;
+                    let loud = FILM_LEVEL / MUSIC_LEVEL;
+                    tape.get(*at - 1).map(|s| s.map(|v| v * loud))
+                }
+                None => music.as_mut().and_then(|m| m.pop_front()),
+            };
             let tune = tune.unwrap_or_default();
             self.music_now += (self.music_goal - self.music_now) * dt * 5.0;
             let (mut left, mut right) = (0.0, 0.0);
@@ -329,6 +351,10 @@ impl Audio {
     }
     pub fn connect(&self, ring: Ring) {
         self.mixer().connect(ring);
+    }
+    /// Ролик начался или, без записи, кончился.
+    pub fn film(&self, tape: Option<Tape>) {
+        self.mixer().film(tape);
     }
     pub fn volumes(&self, music: f32, effects: f32) {
         self.mixer().volumes(music, effects);
@@ -512,6 +538,26 @@ mod tests {
             assert!(loudness(&out[..2000]) > 60.0, "{sound:?} не слышно");
             assert!(m.voices.is_empty() && loudness(&out[RATE as usize * 6..]) < 1.0);
         }
+    }
+
+    #[test]
+    fn film_sounds_alone_and_music_waits_for_it() {
+        let mut m = Mixer::new(0.0);
+        let ring = Ring::default();
+        lock(&ring).extend([[0.5; 2]; 4000]);
+        m.connect(ring.clone());
+        m.volumes(1.0, 0.0);
+        m.film(Some(std::sync::Arc::new(vec![[0.5; 2]; 1000])));
+        let mut out = vec![0; 2000];
+        m.render(&mut out);
+        assert!(loudness(&out[200..]) > 5000.0);
+        assert_eq!(lock(&ring).len(), 4000);
+        // Запись кончилась раньше картинки: тишина, а не музыка.
+        m.render(&mut out);
+        assert!(loudness(&out) < 1.0 && lock(&ring).len() == 4000);
+        m.film(None);
+        m.render(&mut out);
+        assert!(out[0].abs() < 50 && lock(&ring).len() == 3000);
     }
 
     #[test]

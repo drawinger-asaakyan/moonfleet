@@ -416,6 +416,7 @@ impl Menu {
                     ("Масштаб", zoom.into(), true),
                     ("Зелёный экран", yes(s.mono), true),
                     ("Показывать FPS", yes(s.fps), true),
+                    ("Ролик при запуске", yes(s.intro), true),
                 ] {
                     add(&mut out, format!("{name:<18}{value}"), on);
                 }
@@ -584,6 +585,7 @@ impl Menu {
             4 => s.zoom = cycle(&ZOOM_STEPS, s.zoom, up),
             5 => s.mono = !s.mono,
             6 => s.fps = !s.fps,
+            7 => s.intro = !s.intro,
             _ => return None,
         }
         Some(Order::Tune)
@@ -678,8 +680,8 @@ impl Menu {
                 self.settings.livery = Livery::default();
                 return Some(Order::Tune);
             }
-            (Page::Settings, 7) => self.open(Page::Controls),
-            (Page::Settings, 0..=6) => {
+            (Page::Settings, 8) => self.open(Page::Controls),
+            (Page::Settings, 0..=7) => {
                 // Щелчком громкость идёт по кругу, иначе мышью её не убавить.
                 let s = &mut self.settings;
                 match row {
@@ -833,6 +835,14 @@ mod tests {
             m.turn(true);
         }
         assert_eq!(m.settings.pixels, start);
+        m.hover(Some(7));
+        assert_eq!(
+            (enter(&mut m), m.settings.intro),
+            (Some(Order::Tune), false)
+        );
+        m.hover(Some(8));
+        assert_eq!((enter(&mut m), m.page()), (None, Page::Controls));
+        esc(&mut m);
         // Без музыки строку с дорожкой не выбрать.
         m.hover(Some(0));
         down(&mut m);

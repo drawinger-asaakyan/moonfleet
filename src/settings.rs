@@ -19,6 +19,8 @@ pub struct Settings {
     pub zoom: f64,
     pub mono: bool,
     pub fps: bool,
+    /// Показывать ролик при запуске.
+    pub intro: bool,
     /// Раскраска корабля. Таблица, поэтому в файле идёт последней.
     pub livery: Livery,
     /// Свои чертежи по имени корабля.
@@ -38,6 +40,7 @@ impl Settings {
             zoom: cfg.view.zoom,
             mono: false,
             fps: false,
+            intro: true,
             livery: Livery::default(),
             designs: Designs::new(),
         }
@@ -99,6 +102,7 @@ mod tests {
             pixels: Pixels::Half,
             zoom: 2.0,
             mono: true,
+            intro: false,
             livery: Livery::random(5),
             designs: [(cfg.ships[0].name.clone(), vec!["@O".into(), " V".into()])].into(),
             ..Settings::new(&cfg)

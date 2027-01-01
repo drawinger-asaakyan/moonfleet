@@ -58,6 +58,10 @@ fn main() {
     if std::env::args().nth(2).is_some_and(|a| a == "film") {
         return film(&dir);
     }
+    // intro: вступительный ролик, снимки и нагрузка на терминал.
+    if std::env::args().nth(2).is_some_and(|a| a == "intro") {
+        return intro(&dir);
+    }
     let mut report = format!("{}x{} клеток\n", view.0, view.1);
     for (name, ship, height, thrust, boost, ticks) in [
         ("light", 0, 40.0, v2(0.0, 0.0), false, 60),
@@ -514,6 +518,43 @@ fn arms(dir: &str) {
     for (i, ticks) in [2, 5, 7, 8, 10, 16, 28, 44, 70].into_iter().enumerate() {
         fly(&mut g, ticks);
         draw(&format!("warp_{i}"), &g);
+    }
+}
+
+fn intro(dir: &str) {
+    use moonfleet::film::{self, Film};
+    use std::time::Duration;
+    let start = Instant::now();
+    let seconds = film::tape().len() as f64 / 44_100.0;
+    println!("звук {seconds:.1} с, прочитан за {:.0?}", start.elapsed());
+    for (w, h, pixels) in [
+        (150, 45, Pixels::Octant),
+        (150, 45, Pixels::Half),
+        (250, 70, Pixels::Octant),
+    ] {
+        let (mut film, mut screen) = (Film::new(false), Screen::new());
+        let mut b = Buffer::new(w, h);
+        let (mut bytes, mut most, mut slowest) = (0, 0, Duration::ZERO);
+        for n in 0..829 {
+            let one = Instant::now();
+            film.draw_at(
+                Duration::from_secs_f64((n as f64 + 0.5) / 24.0),
+                pixels,
+                false,
+                &mut b,
+            );
+            let out = screen.diff(&b).unwrap().len();
+            slowest = slowest.max(one.elapsed());
+            (bytes, most) = (bytes + out, most.max(out));
+            if h == 45 && pixels == Pixels::Octant && n % 50 == 10 {
+                cells(dir, &format!("intro{n:03}"), &b);
+            }
+        }
+        println!(
+            "{w}x{h}: {:.1} МБ/с, до {} КБ на кадр, худший кадр {slowest:.1?}",
+            bytes as f64 / 1e6 / (829.0 / 24.0),
+            most / 1000,
+        );
     }
 }
 

@@ -10,6 +10,7 @@ use moonfleet::config::{Config, Pixels};
 use moonfleet::deck::{self, Deck, Look};
 use moonfleet::dock::{Dock, Done, Purse};
 use moonfleet::drill::Drill;
+use moonfleet::film::{self, Film};
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::{shift_down, Input, Key};
 use moonfleet::menu::{Code, Menu, Order, Page};
@@ -156,8 +157,8 @@ fn start(args: Args) -> Result<(), String> {
         match session {
             Some(session) => app.play_coop(session),
             None => {
-                app.game.boot = BOOT_SECONDS;
                 app.open_menu();
+                app.premiere();
             }
         }
         app
@@ -333,6 +334,8 @@ struct App {
     /// Идёт игра, а не картинка главного меню.
     playing: bool,
     menu: Option<Menu>,
+    /// Вступительный ролик, поверх всего остального.
+    film: Option<Film>,
     dock: Option<Dock>,
     /// Мостик живёт, пока открыта игра: вещи и разговоры остаются как были.
     deck: Deck,
@@ -401,6 +404,7 @@ impl App {
             music,
             playing: false,
             menu: None,
+            film: None,
             dock: None,
             deck: Deck::new(),
             drill,
@@ -499,6 +503,39 @@ impl App {
         // В бою корабль могли сменить клавишей.
         menu.drill = self.game.drill.as_ref().map_or(self.drill, |s| s.drill);
         self.menu = Some(menu);
+    }
+
+    /// Ролик при запуске, а если он выключен, заставка когитатора.
+    fn premiere(&mut self) {
+        if !self.settings.intro {
+            self.game.boot = BOOT_SECONDS;
+            return;
+        }
+        if let Some(audio) = &self.audio {
+            let tape = film::tape();
+            audio.volumes(self.settings.volumes().0, 0.0);
+            audio.film(Some(tape));
+        }
+        self.film = Some(Film::new(self.audio.is_some()));
+    }
+
+    /// Ролик досмотрели или пропустили: сразу меню.
+    fn curtain(&mut self) {
+        self.film = None;
+        if let Some(audio) = &self.audio {
+            audio.film(None);
+        }
+    }
+
+    /// Любое нажатие пропускает ролик. false: ролика нет.
+    fn skip_film(&mut self, pressed: bool) -> bool {
+        let Some(film) = &self.film else {
+            return false;
+        };
+        if pressed && film.listens() {
+            self.curtain();
+        }
+        true
     }
 
     /// Верфь поверх меню. Из игры меню открывается только ради неё.
@@ -849,6 +886,13 @@ impl App {
     }
 
     fn key(&mut self, ev: KeyEvent, fresh: Option<Key>) {
+        if self.film.is_some() && fresh == Some(Key::Abort) {
+            self.game.quit = true;
+            return;
+        }
+        if self.skip_film(ev.kind != KeyEventKind::Release) {
+            return;
+        }
         if self.strolling() {
             match fresh {
                 Some(Key::Abort) => self.game.quit = true,
@@ -939,6 +983,9 @@ impl App {
 
     /// Мышь в меню. false: меню нет, разбирает игра.
     fn mouse(&mut self, kind: MouseEventKind) -> bool {
+        if self.skip_film(matches!(kind, MouseEventKind::Down(_))) {
+            return true;
+        }
         if self.strolling() {
             let done = self.deck.mouse(kind, self.game.view, self.game.aim);
             self.after_deck(done);
@@ -990,6 +1037,9 @@ impl App {
     /// Время идёт: бой, сеть или картинка меню.
     fn tick(&mut self, ticks: u32, cmd: Command) {
         self.check_door();
+        if self.film.as_ref().is_some_and(Film::over) {
+            self.curtain();
+        }
         if self.strolling() {
             let stick = (cmd.thrust.x, cmd.thrust.y);
             self.deck.step(ticks as f64 * DT, stick, cmd.boost);
@@ -1179,7 +1229,10 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
         if (app.playing && !app.aboard) || app.game.boot > 0.0 {
             renderer.draw(&app.game, &mut frame);
         }
-        if app.strolling() {
+        let (pixels, mono) = (app.game.pixels, app.game.mono);
+        if let Some(film) = &mut app.film {
+            film.draw(pixels, mono, &mut frame);
+        } else if app.strolling() {
             let look = Look {
                 looks: app.game.looks,
                 pixels: app.game.pixels,
