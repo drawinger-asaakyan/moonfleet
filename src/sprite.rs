@@ -1,7 +1,9 @@
+use crate::canvas::scale;
 use crate::effects::hash;
+use crate::livery::{Livery, Ramp, EMBLEMS, HULLS, STRIPES};
 use crate::screen::Rgb;
-use crate::ship::{Design, ModuleKind, CELL_H, CELL_W};
-use crate::vec2::Vec2;
+use crate::ship::{Cut, Design, ModuleKind, CELL_H, CELL_W};
+use crate::vec2::{v2, Vec2};
 
 /// Точек рисунка на метр: при масштабе 1 точка равна пикселю экрана.
 const PER_METER: f64 = 2.0;
@@ -11,15 +13,8 @@ const MH: i64 = 8;
 /// Поля вокруг рисунка: сверху торчат антенны.
 const MARGIN: i64 = 7;
 
-/// Краски от тени к блику. Полутонов нет, поэтому рисунок чёткий.
-type Ramp = [Rgb; 5];
-const STEEL: Ramp = [
-    (34, 40, 52),
-    (62, 70, 86),
-    (100, 110, 126),
-    (142, 152, 166),
-    (204, 212, 220),
-];
+/// Полутонов нет, поэтому рисунок чёткий.
+const STEEL: Ramp = HULLS[0].1;
 const RUST: Ramp = [
     (36, 20, 18),
     (74, 46, 38),
@@ -48,10 +43,20 @@ struct Plan<'a> {
     design: &'a Design,
     accent: Rgb,
     hull: Ramp,
+    pattern: u8,
 }
 
 impl Sprite {
-    pub fn new(design: &Design, enemy: bool) -> Sprite {
+    /// Врагам достаётся ржавчина, раскраска игрока только для своих.
+    pub fn new(design: &Design, enemy: bool, livery: Livery) -> Sprite {
+        let livery = if enemy {
+            Livery::default()
+        } else {
+            livery.checked()
+        };
+        // Кусок рисуется как целый корабль, а лишнее потом срезается.
+        let part = design;
+        let design = design.whole();
         let (cols, rows) = (design.cols as i64, design.rows as i64);
         let (w, h) = (cols * MW + 2 * MARGIN, rows * MH + 2 * MARGIN);
         let paint = design.cfg.paint.map(|[r, g, b]| (r, g, b));
@@ -61,10 +66,19 @@ impl Sprite {
             (_, 16..=24) => (226, 178, 58),
             _ => (64, 124, 190),
         });
+        let accent = match livery.stripe {
+            0 => accent,
+            n => STRIPES[n as usize].1,
+        };
         let plan = Plan {
             design,
             accent,
-            hull: if enemy { RUST } else { STEEL },
+            hull: if enemy {
+                RUST
+            } else {
+                HULLS[livery.hull as usize].1
+            },
+            pattern: livery.pattern,
         };
         let solid: Vec<bool> = (0..w * h)
             .map(|i| plan.solid(i % w - MARGIN, i / w - MARGIN))
@@ -72,7 +86,7 @@ impl Sprite {
         let is = |x: i64, y: i64| {
             (0..w).contains(&x) && (0..h).contains(&y) && solid[(y * w + x) as usize]
         };
-        let px = (0..w * h)
+        let mut px: Vec<Option<Rgb>> = (0..w * h)
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 let (tx, ty) = (x - MARGIN, y - MARGIN);
@@ -93,6 +107,12 @@ impl Sprite {
                 })
             })
             .collect();
+        plan.emblem(livery.emblem, |x, y, color| {
+            px[((y + MARGIN) * w + x + MARGIN) as usize] = Some(color);
+        });
+        if let Some(cut) = &part.cut {
+            hew(design, cut, w, &mut px);
+        }
         Sprite {
             w,
             h,
@@ -115,6 +135,49 @@ impl Sprite {
     }
 }
 
+/// Оставляет от рисунка один кусок: край реза рваный и раскалённый.
+fn hew(whole: &Design, cut: &Cut, w: i64, px: &mut [Option<Rgb>]) {
+    let module = |x: i64, y: i64| {
+        let (col, row) = (x.div_euclid(MW), y.div_euclid(MH));
+        let inside = col >= 0 && row >= 0 && col < whole.cols as i64 && row < whole.rows as i64;
+        inside
+            .then(|| whole.module_index(col as usize, row as usize))
+            .flatten()
+    };
+    let half = v2(whole.cols as f64, whole.rows as f64 * 2.0);
+    let old = px.to_vec();
+    for (i, slot) in px.iter_mut().enumerate() {
+        let (x, y) = (i as i64 % w - MARGIN, i as i64 / w - MARGIN);
+        // Антенны и контур держатся за ближайший модуль.
+        let near = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0), (0, 4), (0, 7)];
+        let Some(m) = near.iter().find_map(|(dx, dy)| module(x + dx, y + dy)) else {
+            *slot = None;
+            continue;
+        };
+        if cut.kept(m) {
+            continue;
+        }
+        let at = v2(
+            (x as f64 + 0.5) / PER_METER - half.x,
+            half.y - (y as f64 + 0.5) / PER_METER,
+        );
+        let depth = (cut.scars.iter())
+            .map(|(point, side)| (at - *point).dot(*side))
+            .fold(f64::MAX, f64::min);
+        let tooth = (hash((x as u64) << 32 ^ (y as u64 & 0xffff)) % 100) as f64 / 100.0;
+        let depth = depth - 0.3 - tooth * 0.7;
+        *slot = match old[i] {
+            Some(color) if cut.stub(m) && depth > 0.0 => Some(match depth {
+                d if d < 0.5 => (255, 236, 176),
+                d if d < 1.0 => (255, 160, 52),
+                d if d < 1.6 => (196, 66, 20),
+                _ => scale(color, 0.5),
+            }),
+            _ => None,
+        };
+    }
+}
+
 impl Plan<'_> {
     fn kind(&self, col: i64, row: i64) -> Option<ModuleKind> {
         let (cols, rows) = (self.design.cols as i64, self.design.rows as i64);
@@ -125,10 +188,16 @@ impl Plan<'_> {
         Some(self.design.modules[i].kind)
     }
 
+    fn glyph(&self, col: i64, row: i64) -> Option<char> {
+        self.kind(col, row)?;
+        let i = self.design.module_index(col as usize, row as usize)?;
+        Some(self.design.modules[i].glyph)
+    }
+
     fn hull(&self, col: i64, row: i64) -> bool {
         matches!(
             self.kind(col, row),
-            Some(ModuleKind::Hull | ModuleKind::Bridge | ModuleKind::Tank)
+            Some(k) if !matches!(k, ModuleKind::Gun | ModuleKind::Engine | ModuleKind::Thruster)
         )
     }
 
@@ -203,9 +272,126 @@ impl Plan<'_> {
                 _ => shade(&self.hull, 3),
             },
             Some(ModuleKind::Gun) => shade(&self.hull, if v < 4 { 3 } else { 2 }),
-            Some(ModuleKind::Engine) => STEEL[(2 - v).max(0) as usize],
+            Some(ModuleKind::Engine) => {
+                // Форсированный двигатель латунный.
+                let hot = self.glyph(col, row) == Some('W');
+                let ramp = if hot { &BRASS } else { &STEEL };
+                ramp[((if hot { 3 } else { 2 }) - v).max(0) as usize]
+            }
+            Some(ModuleKind::Armor) => match (u, v) {
+                (_, 0) => self.hull[4],
+                (_, 7) => self.hull[0],
+                (0, _) if col % 2 == 0 => self.hull[0],
+                (2, 2 | 5) if col % 2 == 0 => self.hull[4],
+                _ => shade(&self.hull, 1),
+            },
+            // Труба с красной боеголовкой.
+            Some(ModuleKind::Silo) => match (u, v) {
+                (0 | 3, _) | (_, 7) => STEEL[0],
+                (_, 0..=1) => (232, 62, 48),
+                (1, _) => STEEL[4],
+                _ => STEEL[2],
+            },
+            // Чёрно-жёлтые полосы: взрывается.
+            Some(ModuleKind::Magazine) => match v {
+                2..=5 if (tx + v).rem_euclid(4) < 2 => (226, 178, 58),
+                2..=5 => (26, 22, 18),
+                _ => shade(&STEEL, 1),
+            },
+            Some(ModuleKind::Generator) => match (u, v) {
+                (1 | 2, 3 | 4) => (228, 252, 255),
+                (1 | 2, 1..=6) | (_, 3 | 4) => (54, 152, 184),
+                _ => STEEL[0],
+            },
+            Some(ModuleKind::Workshop) => match (u, v) {
+                (1 | 2, 2..=5) | (_, 3 | 4) => (150, 255, 164),
+                _ => shade(&STEEL, 1),
+            },
             Some(ModuleKind::Thruster) if v < 5 => STEEL[1],
             _ => self.plating(col, row, tx, v, light),
+        }
+    }
+
+    /// Краска поверх обшивки.
+    fn pattern(&self, col: i64, row: i64, tx: i64, v: i64, light: i64) -> Option<Rgb> {
+        // Оконечности корпуса.
+        let edge = (1..=3).any(|d| self.kind(col - d, row).is_none())
+            ^ (1..=3).any(|d| self.kind(col + d, row).is_none());
+        let ty = row * MH + v;
+        // Расстояние от середины корабля, одинаковое для обоих бортов.
+        let wide = self.design.cols as i64 * MW;
+        let side = (2 * tx + 1 - wide).abs() / 2;
+        let painted = match self.pattern {
+            0 => return (edge && (5..7).contains(&v) && light >= 0).then_some(self.accent),
+            2 => (4..8).contains(&side) || side < 2,
+            3 if edge && v > 0 => {
+                if (side + ty).rem_euclid(8) >= 4 {
+                    return Some(self.hull[0]);
+                }
+                true
+            }
+            4 => edge && v > 0 && (side.div_euclid(2) + ty.div_euclid(2)) % 2 == 0,
+            5 => {
+                // Пятна из крупных точек, соседние слипаются.
+                let spot = |x: i64, y: i64| hash((x as u64) << 32 ^ (y as u64) ^ 77) % 100;
+                let (x, y) = (tx.div_euclid(3), ty.div_euclid(2));
+                spot(x.div_euclid(2), y.div_euclid(2)) * 2 + spot(x, y) < 130
+            }
+            6 => 2 * ty >= self.design.rows as i64 * MH,
+            _ => false,
+        };
+        // Кромки и швы читаются и под краской.
+        let shade = match light {
+            ..0 => 0.6,
+            0 if v == 0 => 0.8,
+            _ => 1.0,
+        };
+        painted.then(|| scale(self.accent, shade))
+    }
+
+    /// Знак на ровном месте корпуса поближе к середине, а если место сбоку, то на обоих бортах.
+    fn emblem(&self, which: u8, mut put: impl FnMut(i64, i64, Rgb)) {
+        const SIZE: i64 = 7;
+        if which == 0 {
+            return;
+        }
+        let rows = &EMBLEMS[which as usize].1;
+        let (w, h) = (self.design.cols as i64 * MW, self.design.rows as i64 * MH);
+        let fits = |x: i64, y: i64, tanks: bool| {
+            (0..SIZE * SIZE).all(|i| {
+                let (tx, ty) = (x + i % SIZE, y + i / SIZE);
+                let kind = self.kind(tx.div_euclid(MW), ty.div_euclid(MH));
+                let place = matches!(kind, Some(ModuleKind::Hull | ModuleKind::Armor))
+                    || tanks && kind == Some(ModuleKind::Tank);
+                place && self.solid(tx, ty)
+            })
+        };
+        // Сначала чистая обшивка, на баки знак ложится, только если больше некуда.
+        let place = [false, true].into_iter().find_map(|tanks| {
+            (0..=w - SIZE)
+                .flat_map(|x| (0..=h - SIZE).map(move |y| (x, y)))
+                .filter(|&(x, y)| fits(x, y, tanks))
+                .min_by_key(|&(x, y)| ((2 * x + SIZE - w).abs() + (2 * y + SIZE - h).abs(), x, y))
+        });
+        let Some((x, y)) = place else { return };
+        let bright = |c: Rgb| c.0 as u32 + c.1 as u32 + c.2 as u32;
+        let (ink, back) = if bright(self.hull[3]) > 480 {
+            ((8, 10, 16), self.hull[4])
+        } else {
+            ((240, 246, 250), self.hull[0])
+        };
+        let mirror = w - SIZE - x;
+        let sides = if (mirror - x).abs() > SIZE + 1 && fits(mirror, y, true) {
+            vec![x, mirror]
+        } else {
+            vec![x]
+        };
+        for x in sides {
+            for i in 0..SIZE * SIZE {
+                let (u, v) = (i % SIZE, i / SIZE);
+                let mark = rows[v as usize].as_bytes()[u as usize] == b'#';
+                put(x + u, y + v, if mark { ink } else { back });
+            }
         }
     }
 
@@ -215,11 +401,8 @@ impl Plan<'_> {
         let (panel, pu) = ((tx + shift).div_euclid(8), (tx + shift).rem_euclid(8));
         let id = hash((panel as u64) << 32 ^ (row as u64 & 0xffff));
         let seam = pu == 0 || v == 0;
-        // Полоса цвета у оконечностей.
-        let edge = (1..=3).any(|d| self.kind(col - d, row).is_none())
-            ^ (1..=3).any(|d| self.kind(col + d, row).is_none());
-        if edge && (5..7).contains(&v) && light >= 0 {
-            return self.accent;
+        if let Some(paint) = self.pattern(col, row, tx, v, light) {
+            return paint;
         }
         if light == 0 && !seam {
             match id % 7 {
@@ -237,5 +420,39 @@ impl Plan<'_> {
         let lower = row * 2 >= self.design.rows as i64;
         let base = 2 + i64::from(!lower || (id >> 8).is_multiple_of(4)) - i64::from(seam);
         self.hull[(base + light).clamp(0, 4) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, DEFAULT};
+    use crate::livery::{Part, PARTS};
+
+    #[test]
+    fn every_paint_shows_on_every_ship_and_never_on_enemies() {
+        let cfg = Config::parse(DEFAULT).unwrap();
+        for plan in &cfg.ships {
+            let design = Design::new(plan, &cfg);
+            let stock = Sprite::new(&design, false, Livery::default());
+            let foe = Sprite::new(&design, true, Livery::default());
+            for part in PARTS.into_iter().filter(|p| *p != Part::Flame) {
+                let mut livery = Livery::default();
+                livery.turn(part, true);
+                while livery != Livery::default() {
+                    let s = Sprite::new(&design, false, livery);
+                    let changed = s.px.iter().zip(&stock.px).filter(|(a, b)| a != b).count();
+                    // Заводской цвет может совпасть с выбранным.
+                    if part != Part::Stripe {
+                        assert!(changed > 10, "{} {livery:?}", plan.name);
+                    }
+                    // Силуэт не меняется: по нему целятся.
+                    let shape = |s: &Sprite| s.px.iter().map(|p| p.is_some()).collect::<Vec<_>>();
+                    assert_eq!(shape(&s), shape(&stock));
+                    assert_eq!(Sprite::new(&design, true, livery).px, foe.px);
+                    livery.turn(part, true);
+                }
+            }
+        }
     }
 }

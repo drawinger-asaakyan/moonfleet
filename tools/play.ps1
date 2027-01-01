@@ -1,5 +1,5 @@
-﻿# Проверка настоящей игры около минуты: Windows Terminal и обычная консоль сразу.
-# Главное меню, настройки, облики по Tab, пауза, победа, выход и продолжение, ячейки, испорченное сохранение. Отчёты и снимки в %TEMP%\moonfleet-check.
+﻿# Проверка настоящей игры, около минуты: Windows Terminal и обычная консоль сразу.
+# Главное меню, мостик, верфь, тренировочный ангар с лазером и прыжком, настройки, облики по Tab, пауза, победа, выход и продолжение, ячейки, испорченное сохранение. Отчёты и снимки в %TEMP%\moonfleet-check.
 # Имя con.txt нельзя: в Windows con зарезервировано.
 # NO_COLOR в окружении лишает игру цвета, поэтому убираем.
 $env:NO_COLOR = $null
@@ -14,5 +14,5 @@ wt.exe -w mfcheck --size 150,45 --title mf-wt --suppressApplicationTitle $py $pl
 Start-Process conhost.exe -ArgumentList "`"$py`" `"$play`" `"$exe`" `"$d\conhost.txt`""
 function Test-Done($f) { (Test-Path $f) -and (Select-String $f -Pattern '^END' -Quiet) }
 $t = 0
-while ($t -lt 90 -and -not ((Test-Done "$d\wt.txt") -and (Test-Done "$d\conhost.txt"))) { Start-Sleep 1; $t++ }
+while ($t -lt 120 -and -not ((Test-Done "$d\wt.txt") -and (Test-Done "$d\conhost.txt"))) { Start-Sleep 1; $t++ }
 'wt', 'conhost' | ForEach-Object { "=== $_"; Get-Content "$d\$_.txt" -Encoding utf8 }

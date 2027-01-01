@@ -2,9 +2,13 @@ target/
 *save.toml
 *.broken.toml
 moonfleet.exe
+/moonfleet
+*.tar.gz
 coop-address.txt
 *save-?.toml
 *.old-*.toml
 *settings.toml
 # Чужая музыка: у каждого своя
 music/
+*.zip
+/video/

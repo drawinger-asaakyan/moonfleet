@@ -1,6 +1,7 @@
 //! Экраны между волнами: разговор с портретом и кузня.
 
 use crate::canvas::{blend_cell, density, mix, scale, Canvas};
+use crate::config::Pixels;
 use crate::effects::hash;
 use crate::forge::{self, ALL, MAX_LEVEL};
 use crate::game::Game;
@@ -39,7 +40,7 @@ pub struct Props {
 }
 
 /// Наибольший портрет в стольких клетках по высоте и ширине.
-fn face_size(rows: usize, cols: usize) -> (usize, usize) {
+pub(crate) fn face_size(rows: usize, cols: usize) -> (usize, usize) {
     let wide = |rows: usize| (rows * 2 * FACE.0 + FACE.1 / 2) / FACE.1;
     let rows = (1..=rows).rev().find(|&r| wide(r) <= cols).unwrap_or(1);
     (wide(rows), rows)
@@ -97,18 +98,50 @@ pub(crate) fn resample(source: &[u8], wide: usize, part: Area, w: usize, h: usiz
     Face { w, px }
 }
 
+/// Каким показать портрет.
+pub(crate) struct Show {
+    pub look: u8,
+    pub time: f64,
+    pub pixels: Pixels,
+    pub mono: bool,
+    /// Сколько секунд длится связь: сначала помехи.
+    pub age: f64,
+    /// Говорит прямо сейчас.
+    pub live: bool,
+}
+
 impl Props {
     /// Портрет прямо в клетки: у каждой два усреднённых цвета.
     fn portrait(&mut self, game: &Game, who: Who, at: Area, age: f64, live: bool, b: &mut Buffer) {
-        let (kw, kh) = density(game.pixels);
+        let show = Show {
+            look: game.looks[who as usize],
+            time: game.time,
+            pixels: game.pixels,
+            mono: game.mono,
+            age,
+            live,
+        };
+        self.picture(who, show, at, b);
+    }
+
+    pub(crate) fn picture(&mut self, who: Who, show: Show, at: Area, b: &mut Buffer) {
+        let Show {
+            look,
+            time,
+            pixels,
+            mono,
+            age,
+            live,
+        } = show;
+        let (kw, kh) = density(pixels);
         let (w, h) = (at.w * kw, at.h * kh);
         // По четыре облика подряд на каждого собеседника.
-        let slot = who as usize * LOOKS as usize + game.looks[who as usize] as usize;
+        let slot = who as usize * LOOKS as usize + look as usize;
         let face = (self.faces)
             .entry((slot, w, h))
             .or_insert_with(|| shrink(slot, w, h));
         let foe = who == Who::Heretek;
-        let tick = (game.time * 14.0) as u64;
+        let tick = (time * 14.0) as u64;
         // Помехи в начале связи; у еретеха сигнал рвётся всё время.
         let torn = |row: usize| -> i64 {
             let h = hash((tick << 20) ^ (row as u64 / (kh as u64 * 2)));
@@ -127,10 +160,10 @@ impl Props {
         };
         // Говорящий светится в такт речи.
         let pulse = if live {
-            let t = game.time;
+            let t = time;
             0.95 + 0.3 * (t * 17.0).sin() * (t * 7.3).sin()
         } else {
-            0.85 + 0.08 * (game.time * 2.0).sin()
+            0.85 + 0.08 * (time * 2.0).sin()
         };
         let pulse = (pulse * 12.0).round() / 12.0;
         let shift: Vec<i64> = (0..h).map(torn).collect();
@@ -146,15 +179,11 @@ impl Props {
                         k *= 1.25;
                     }
                     *slot = scale(color, k);
-                    if game.mono {
+                    if mono {
                         *slot = green(*slot);
                     }
                 }
-                b.put(
-                    at.x + cx,
-                    at.y + cy,
-                    blend_cell(&px[..kw * kh], game.pixels),
-                );
+                b.put(at.x + cx, at.y + cy, blend_cell(&px[..kw * kh], pixels));
             }
         }
     }
@@ -456,7 +485,7 @@ pub fn forge(
     let info = l.row(ALL.len()) as i64 - 2;
     let last = row >= ALL.len();
     if !last {
-        let effect = ALL[row].effect(game.base(), game.levels[row]);
+        let effect = ALL[row].effect(&game.hull(), game.levels[row]);
         b.text(x + 3, info, &effect, HIGH);
     }
     let go = match ui::consent(game) {
@@ -470,7 +499,7 @@ pub fn forge(
     }
     let help = match ui::consent(game) {
         Some(_) => "W/S  Enter купить  Tab корабль  Esc готов  F1 меню",
-        None => "W/S выбор  Enter купить  Esc в бой  F1 меню",
+        None => "W/S  Enter купить  Esc в бой  C верфь  F1 меню",
     };
     b.text(x + 3, y + l.list.h as i64 - 2, help, DIM);
 
@@ -506,8 +535,9 @@ pub fn forge(
     if room >= ALL.len() + 6 {
         let top = (ny + 1 + room - ALL.len()) as i64;
         b.text(at, top - 1, &game.base().name.to_uppercase(), MID);
+        let hull = game.hull();
         for (i, up) in ALL.into_iter().enumerate() {
-            let now = up.effect(game.base(), game.levels[i]);
+            let now = up.effect(&hull, game.levels[i]);
             let (what, value) = now.split_once(": ").unwrap_or((&now, ""));
             let value = value.split(" → ").next().unwrap_or(value);
             let dots = "·".repeat(20usize.saturating_sub(what.chars().count()));

@@ -45,6 +45,67 @@ forge = ["Looking for Tracy Tzu"]                               # разгово
 battle = ["Roller Mobster", "Obituary", "SexKiller on the Loose"] # на каждую волну следующая
 boss = ["Hang'Em All"]                                          # волны с Ульем и Левиафаном
 
+# Верфь: игрок пересобирает любой свой корабль. Модули описаны в src/yard.rs, орудия здесь.
+[yard]
+allowance = 60         # на столько трофеев корабль может быть дороже заводского бесплатно, дальше доплата
+
+# glyph: буква в чертеже. size: клеток в ряд. tons и price за всё орудие. ammo на каждый ствол.
+[[weapons]]
+glyph = "a"
+name = "Автопушка «Шило»"
+about = "Лёгкая и частая."
+size = 1
+tons = 4.0
+price = 14.0
+gun = { damage = 10.0, reload = 0.14, speed = 190.0, ammo = 450 }
+
+[[weapons]]
+glyph = "d"
+name = "Дробовик «Жнец»"
+about = "Страшен в упор."
+size = 1
+tons = 10.0
+price = 20.0
+gun = { damage = 14.0, reload = 0.9, speed = 150.0, ammo = 60, pellets = 7, spread = 4.0 }
+
+[[weapons]]
+glyph = "c"
+name = "Пушка «Молот»"
+about = "Надёжный главный калибр."
+size = 2
+tons = 24.0
+price = 28.0
+gun = { damage = 110.0, reload = 0.9, speed = 165.0, ammo = 70 }
+
+[[weapons]]
+glyph = "p"
+name = "Плазма «Светоч»"
+about = "Быстро жжёт, медленно летит."
+size = 2
+tons = 18.0
+price = 36.0
+gun = { damage = 36.0, reload = 0.3, speed = 120.0, ammo = 170, spread = 1.5 }
+
+[[weapons]]
+glyph = "g"
+name = "Гаусс «Копьё»"
+about = "Прошивает издалека, отдача двигает корабль."
+size = 3
+tons = 38.0
+price = 48.0
+gun = { damage = 300.0, reload = 1.9, speed = 270.0, ammo = 32 }
+
+# beam: дальность луча в метрах, он бьёт мгновенно и насквозь. charge: сколько секунд держать спуск.
+# damage у луча: запас на весь путь, каждый прожжённый модуль забирает часть.
+[[weapons]]
+glyph = "l"
+name = "Лазер «Гильотина»"
+about = "Режет насквозь. Через мостик, бак или погреб: пополам."
+size = 3
+tons = 30.0
+price = 56.0
+gun = { damage = 520.0, reload = 2.6, speed = 5000.0, ammo = 24, spread = 0.0, beam = 600.0, charge = 0.8 }
+
 # Рисунок корабля: одна буква = клетка 2 x 4 м.
 #   # корпус   @ мостик   O бак   = орудие   V маршевый двигатель   ^ верхний движок (толкает вниз)
 # Слитные VV считаются одним двигателем. Масса и инерция считаются по рисунку.

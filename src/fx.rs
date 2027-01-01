@@ -65,6 +65,18 @@ pub enum Fx {
         #[serde(with = "short")]
         power: f64,
     },
+    /// Луч лазера.
+    Beam {
+        from: Vec2,
+        to: Vec2,
+    },
+    /// Варп-прыжок корабля радиуса `size`.
+    Warp {
+        from: Vec2,
+        to: Vec2,
+        #[serde(with = "short")]
+        size: f64,
+    },
     /// Доклад в журнал.
     Say(String),
 }

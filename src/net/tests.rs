@@ -609,3 +609,146 @@ fn late_packets_do_not_undo_goodbye() {
     w.host.update(w.now, &mut w.h);
     assert!(!w.h.mate_here() && w.h.hold.is_none());
 }
+
+#[test]
+fn craters_and_paint_reach_the_other_player() {
+    let mut w = World::joined(75.0, 0.1);
+    let paint = |seed| Livery::random(seed);
+    (w.h.livery, w.g.livery) = (paint(1), paint(2));
+    // Больше кусков, чем влезает в один снимок.
+    for i in 0..40 {
+        w.h.terrain.crater(100.0 + i as f64 * 25.0, 6.0, 1.0);
+    }
+    w.run(2.0);
+    let same = |w: &World| {
+        (0..2400).all(|i| {
+            let x = i as f64 * 0.5;
+            (w.h.terrain.height(x), w.h.terrain.soot(x))
+                == (w.g.terrain.height(x), w.g.terrain.soot(x))
+        })
+    };
+    assert!(same(&w) && w.g.terrain.soot(100.0) > 0.9);
+    let mate = |g: &Game| g.mate.as_ref().unwrap().livery;
+    assert_eq!((mate(&w.h), mate(&w.g)), (paint(2), paint(1)));
+
+    // Вошедший заново видит то же поле боя.
+    w.guest = Guest::new(addr(1), w.now);
+    w.g = Game::new(Config::parse(DEFAULT).unwrap(), (150, 45));
+    w.g.guest = true;
+    w.wire.clear();
+    w.run(6.0);
+    assert!(same(&w) && w.g.terrain.soot(100.0) > 0.9);
+    w.h.terrain.heal();
+    w.run(2.0);
+    assert!(same(&w) && w.g.terrain.soot(100.0) == 0.0);
+}
+
+#[test]
+fn rebuilt_ships_reach_the_other_player() {
+    let mut w = World::joined(75.0, 0.1);
+    let plan = |g: &Game, glyphs: &str| {
+        let base = &g.cfg.ships[0];
+        let mut art: Vec<String> = base.art.iter().map(|l| l.replace('^', "#")).collect();
+        art.insert(0, format!("{glyphs:^12}"));
+        assert!(yard::faults(base, &art, &g.cfg).is_empty());
+        (base.name.clone(), art)
+    };
+    w.h.next_wave = Some(90.0);
+    let ((name, cheap), (_, dear)) = (plan(&w.h, "cc##cc"), plan(&w.h, "SSS"));
+    w.h.designs.insert(name.clone(), cheap.clone());
+    w.h.order_refit();
+    w.g.designs.insert(name.clone(), cheap.clone());
+    w.run(2.0);
+    for g in [&w.h, &w.g] {
+        let m = g.mate.as_ref().unwrap();
+        assert_eq!((&g.fit, &m.fit), (&cheap, &cheap));
+        assert_eq!((g.ship.guns.len(), m.ship.guns.len()), (6, 6));
+    }
+    // Дорогой чертёж второму не по карману, потом хватает.
+    w.g.designs.insert(name.clone(), dear.clone());
+    w.run(2.0);
+    assert_eq!(w.g.fit, cheap);
+    let price = yard::surcharge(&w.h.cfg.ships[0], &dear, &w.h.cfg);
+    w.h.mate.as_mut().unwrap().trophies = price + 3;
+    w.g.designs.insert(name.clone(), Vec::new());
+    w.run(1.0);
+    assert!(w.g.fit.is_empty());
+    w.g.designs.insert(name, dear.clone());
+    w.run(1.0);
+    assert_eq!((&w.g.fit, w.g.trophies, w.g.invested), (&dear, 3, price));
+    // Сохранение и негодный чертёж.
+    assert_eq!(w.h.coop_save().unwrap().mate.fit, dear);
+    w.g.designs
+        .insert(w.g.base().name.clone(), vec!["VVV".into()]);
+    w.run(1.0);
+    assert_eq!(w.g.fit, dear);
+}
+
+/// Ставит врага `kind` перед напарником и разрубает его лучом напарника.
+fn cut_in_half(w: &mut World, kind: usize) -> usize {
+    let lance = w.h.cfg.weapons.iter().position(|x| x.gun.beam > 0.0);
+    let gun = w.h.cfg.weapons[lance.unwrap()].gun;
+    w.h.enemies.clear();
+    w.h.next_wave = Some(1e6);
+    let at = w.mate().pos + v2(70.0, 90.0);
+    w.h.add_enemy(kind, at);
+    w.h.enemies[0].ship.shield = 0.0;
+    let bridge = w.h.enemies[0].ship.clone();
+    let m = (bridge.design.modules.iter())
+        .find(|m| m.kind == crate::ship::ModuleKind::Bridge)
+        .unwrap();
+    let from = bridge.to_world(m.pos) + v2(0.0, 40.0);
+    w.h.lance(Shell {
+        pos: from,
+        vel: v2(0.0, -gun.speed),
+        damage: gun.damage * 3.0,
+        friendly: true,
+        owner: 1,
+        age: 0.0,
+        beam: gun.beam,
+    });
+    w.h.enemies.len()
+}
+
+#[test]
+fn severed_ships_look_the_same_to_both() {
+    for kind in [2, 3, 10] {
+        let mut w = World::joined(60.0, 0.05);
+        let n = cut_in_half(&mut w, kind);
+        assert!(n > 1, "враг {kind}: кусков {n}");
+        w.run(0.6);
+        for e in w.h.enemies.iter().filter(|e| !e.ship.crashed) {
+            let twin = w.g.enemies.iter().find(|t| t.id == e.id);
+            let twin = twin.unwrap_or_else(|| panic!("нет куска {} врага {kind}", e.id));
+            assert_eq!(twin.ship.design.stamp, e.ship.design.stamp);
+            let (a, b) = (&twin.ship.design, &e.ship.design);
+            assert_eq!(a.contacts.len(), b.contacts.len());
+            let far = (twin.ship.pos - e.ship.pos).len();
+            assert!(far < 12.0, "враг {kind}: {far}");
+        }
+        println!(
+            "враг {kind}: кусков {n}, самый большой снимок {}",
+            w.biggest
+        );
+    }
+}
+
+#[test]
+fn mate_warps_at_once_and_agrees_with_the_host() {
+    let mut w = World::joined(120.0, 0.0);
+    let from = w.g.ship.pos;
+    w.g.aim = (110, 8);
+    let goal = w.g.aim_point();
+    w.g.press(Key::Warp);
+    w.run(1.5 * FRAME);
+    // У себя прыгает сразу, не дожидаясь ответа.
+    assert!(
+        (w.g.ship.pos - from).len() > 15.0,
+        "{:?} {goal:?}",
+        w.g.ship.pos
+    );
+    w.run(1.0);
+    assert!((w.mate().pos - from).len() > 15.0);
+    assert!(gap(&w) < 3.0, "{}", gap(&w));
+    assert!(w.g.ship.warp_cooldown > 3.0 && w.mate().warp_cooldown > 3.0);
+}

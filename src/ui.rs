@@ -160,9 +160,10 @@ pub fn draw(game: &Game, b: &mut Buffer) {
     journal(game, &mut p);
     dial_labels(game, &mut p);
     let y = p.b.h as i64 - 1;
-    let help = "WASD тяга │ Space форсаж │ ЛКМ огонь │ ПКМ/Q ракета │ F дух │ Tab корабль │ T учения │ R повтор │ M звук │ Esc меню";
+    let help = "WASD тяга │ Space форсаж │ ЛКМ огонь │ ПКМ/Q ракета │ F дух │ X варп │ Tab корабль │ T учения │ R повтор │ Esc меню";
     let help = match game.mate {
         Some(_) => help.replace("T учения", "P пауза"),
+        None if game.drill.is_some() => help.replace("T учения", "T мишени"),
         None => help.to_string(),
     };
     p.b.text(0, y, &" ".repeat(p.b.w), DIM);
@@ -218,6 +219,21 @@ fn instruments(game: &Game, p: &mut Panel) {
     let twr = s.thrust_to_weight(&game.cfg);
     p.value(13, 6, &format!("{twr:>5.2}"), state(twr, 1.0, 1.2));
 
+    // Справа от крена и тяги: варп-катушка и накопитель лазера.
+    let ready = 1.0 - s.warp_cooldown / crate::warp::COOLDOWN;
+    gauge(p, 5, "ВАРП", ready, ready >= 1.0);
+    let beams = (0..s.guns.len()).filter(|&i| s.design.guns[i].gun.beam > 0.0 && s.gun_works(i));
+    let loaded = beams.map(|i| match s.guns[i].charge > 0.0 {
+        true => (s.charge(i), false),
+        false => {
+            let share = 1.0 - s.guns[i].cooldown / s.design.guns[i].gun.reload;
+            (share, share >= 1.0)
+        }
+    });
+    if let Some((share, ready)) = loaded.max_by(|a, b| a.0.total_cmp(&b.0)) {
+        gauge(p, 6, "ЛУЧ", share, ready);
+    }
+
     let fuel = s.fuel / s.design.fuel_capacity.max(1e-9);
     p.bar(7, "ПРОМЕТИЙ", fuel, state(fuel, 0.1, 0.3));
     let heat = if s.overheated {
@@ -246,8 +262,9 @@ fn instruments(game: &Game, p: &mut Panel) {
     } else {
         p.value(13, 11, " СПИТ: ИНЕРЦИЯ [F] ", State::Warn);
     }
-    let shots = s.ammo as f64 / s.design.cfg.gun.ammo.max(1) as f64;
-    p.value(13, 12, &format!("{:>4}", s.ammo), state(shots, 0.1, 0.3));
+    let (rounds, full) = s.rounds();
+    let shots = rounds as f64 / full.max(1) as f64;
+    p.value(13, 12, &format!("{rounds:>4}"), state(shots, 0.1, 0.3));
     let working = (0..s.guns.len()).filter(|&i| s.gun_works(i)).count();
     let guns = if working == s.guns.len() {
         State::Good
@@ -264,7 +281,7 @@ fn instruments(game: &Game, p: &mut Panel) {
     };
     p.b.text(13, 13, &racks, if left > 0 { HIGH } else { DIM });
 
-    let shield = s.design.cfg.shield;
+    let shield = s.shield_limit();
     if shield > 0.0 {
         let share = s.shield / shield;
         p.bar(14, "ЩИТ", share, state(share, 0.05, 0.3));
@@ -287,6 +304,18 @@ fn instruments(game: &Game, p: &mut Panel) {
     p.b.text(2, 15, &wave, DIM);
 }
 
+/// Маленькая шкала в правой половине приборов; полная светится.
+fn gauge(p: &mut Panel, y: i64, label: &str, share: f64, ready: bool) {
+    let full = (share.clamp(0.0, 1.0) * 8.0) as i64;
+    p.b.text(21, y, label, MID);
+    for i in 0..8 {
+        let on = i < full;
+        let tint = if ready { HIGH } else { MID };
+        let (mark, color) = if on { ("█", tint) } else { ("░", DIM) };
+        p.b.text(26 + i, y, mark, color);
+    }
+}
+
 /// Запас прочности: ноль, когда корабль гибнет.
 pub fn armour(s: &Ship) -> f64 {
     ((s.integrity() - 0.4) / 0.6).clamp(0.0, 1.0)
@@ -298,7 +327,12 @@ fn auspex(game: &Game, p: &mut Panel) {
     p.title(x, 0, w, "АУСПЕК");
     p.fill(x + 1, 9, w - 2, h - 10);
     p.b.text(x + 1, 9, &"─".repeat(w as usize - 2), DIM);
-    if game.training {
+    if let Some(s) = &game.drill {
+        let alive = game.enemies.iter().filter(|e| e.ship.alive()).count();
+        p.b.text(x + 2, 10, &format!("АНГАР: МИШЕНЕЙ {alive}"), HIGH);
+        let text = format!("СБИТО {}, {}", game.kills, s.drill.conduct.name());
+        p.b.text(x + 2, 11, &text, MID);
+    } else if game.training {
         p.b.text(x + 2, 10, "УЧЕНИЯ: ЕРЕТИКОВ НЕТ", HIGH);
     } else {
         let alive = game.enemies.iter().filter(|e| e.ship.alive()).count();
@@ -635,6 +669,9 @@ fn messages(game: &Game, p: &mut Panel) {
             "новый корабль дадут после победы",
         ];
         (lines.map(String::from).to_vec(), true)
+    } else if s.crashed && game.drill.is_some() {
+        let next = "новый уже на стапеле".to_string();
+        (vec!["КОРАБЛЬ РАЗБИТ".into(), next], true)
     } else if s.crashed {
         let score = format!("волна {}, повержено {}", game.wave, game.kills);
         let end = "КОРАБЛЬ РАЗБИТ".to_string();

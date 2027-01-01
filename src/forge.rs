@@ -1,6 +1,6 @@
 //! Кузня: улучшения корабля за трофеи между волнами.
 
-use crate::config::ShipConfig;
+use crate::config::{GunConfig, ShipConfig};
 
 pub const MAX_LEVEL: u8 = 4;
 /// Цена первой ступени, каждая следующая дороже на столько же.
@@ -103,18 +103,25 @@ pub fn price(level: u8) -> Option<u32> {
 /// Корабль со всеми купленными улучшениями.
 pub fn apply(base: &ShipConfig, levels: &Levels) -> ShipConfig {
     let mut s = base.clone();
+    let guns = |s: &mut ShipConfig, f: &dyn Fn(&mut GunConfig)| {
+        f(&mut s.gun);
+        let arms = s.fitout.iter_mut().flat_map(|y| &mut y.arms);
+        arms.for_each(|w| f(&mut w.gun));
+    };
     for (up, &level) in ALL.iter().zip(levels) {
         let n = level as f64;
         match up {
             Upgrade::Plates => s.armor *= 1.0 + 0.12 * n,
             Upgrade::Shield => s.shield += 60.0 * n,
             Upgrade::Servitors => s.servitors += 5.0 * n,
-            Upgrade::Caliber => s.gun.damage *= 1.0 + 0.12 * n,
-            Upgrade::Litany => s.gun.reload *= 0.91f64.powf(n),
+            Upgrade::Caliber => guns(&mut s, &|g| g.damage *= 1.0 + 0.12 * n),
+            Upgrade::Litany => guns(&mut s, &|g| g.reload *= 0.91f64.powf(n)),
             Upgrade::Spirit => {
-                s.gun.speed *= 1.0 + 0.07 * n;
-                s.gun.spread *= 0.8f64.powf(n);
-                s.gun.ammo = (s.gun.ammo as f64 * (1.0 + 0.15 * n)) as u32;
+                guns(&mut s, &|g| {
+                    g.speed *= 1.0 + 0.07 * n;
+                    g.spread *= 0.8f64.powf(n);
+                    g.ammo = (g.ammo as f64 * (1.0 + 0.15 * n)) as u32;
+                });
             }
             Upgrade::Silos => {
                 s.missiles += (base.missiles / 4).max(1) * level as u32;

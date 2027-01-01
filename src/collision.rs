@@ -26,13 +26,12 @@ fn inside(a: &Ship, b: &Ship) -> Vec<Vec2> {
 
 /// Ось, вдоль которой прямоугольники кораблей перекрыты меньше всего: от `b` к `a`.
 fn escape(a: &Ship, b: &Ship) -> Vec2 {
-    let half = |s: &Ship| v2(s.design.cols as f64, s.design.rows as f64 * 2.0);
     let axes = |s: &Ship| [v2(1.0, 0.0).rotate(s.angle), v2(0.0, 1.0).rotate(s.angle)];
     let spread = |s: &Ship, n: Vec2| {
-        let ([x, y], h) = (axes(s), half(s));
+        let ([x, y], h) = (axes(s), s.design.half);
         x.dot(n).abs() * h.x + y.dot(n).abs() * h.y
     };
-    let gap = a.to_world(Vec2::ZERO) - b.to_world(Vec2::ZERO);
+    let gap = a.to_world(a.design.middle) - b.to_world(b.design.middle);
     let [a0, a1] = axes(a);
     let [b0, b1] = axes(b);
     let overlap = |n: Vec2| spread(a, n) + spread(b, n) - gap.dot(n).abs();

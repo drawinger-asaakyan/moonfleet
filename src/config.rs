@@ -17,6 +17,35 @@ pub struct Config {
     pub ships: Vec<ShipConfig>,
     #[serde(default)]
     pub enemies: Vec<ShipConfig>,
+    #[serde(default)]
+    pub yard: YardConfig,
+    /// Орудия, которые можно поставить на верфи.
+    #[serde(default)]
+    pub weapons: Vec<Weapon>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct YardConfig {
+    /// На сколько трофеев дороже заводского может быть корабль без доплаты.
+    pub allowance: u32,
+}
+
+/// Орудие с верфи.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weapon {
+    /// Буква в чертеже, строчная латинская.
+    pub glyph: char,
+    pub name: String,
+    #[serde(default)]
+    pub about: String,
+    /// Клеток в ряд.
+    pub size: usize,
+    pub tons: f64,
+    pub price: f64,
+    /// `ammo` здесь на один ствол.
+    pub gun: GunConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -130,6 +159,9 @@ pub struct ShipConfig {
     #[serde(default = "bounty")]
     pub bounty: u32,
     pub art: Vec<String>,
+    /// Корабль перестроен на верфи.
+    #[serde(skip)]
+    pub fitout: Option<crate::yard::Fitout>,
 }
 
 fn one() -> f64 {
@@ -162,7 +194,7 @@ pub struct Hangar {
     pub pause: f64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GunConfig {
     pub damage: f64,
@@ -173,6 +205,10 @@ pub struct GunConfig {
     pub pellets: u32,
     /// Разброс в каждую сторону, градусов.
     pub spread: f64,
+    /// Дальность луча, м. Ноль: обычный снаряд.
+    pub beam: f64,
+    /// Сколько секунд держать спуск до выстрела.
+    pub charge: f64,
 }
 
 impl Default for GunConfig {
@@ -184,6 +220,8 @@ impl Default for GunConfig {
             ammo: 400,
             pellets: 1,
             spread: 0.5,
+            beam: 0.0,
+            charge: 0.0,
         }
     }
 }
@@ -333,6 +371,21 @@ impl Config {
             }
             if !h.pause.is_finite() || h.pause <= 0.0 {
                 return Err(format!("{}: hangar.pause должно быть больше нуля", s.name));
+            }
+        }
+        for (i, w) in self.weapons.iter().enumerate() {
+            let g = &w.gun;
+            let numbers = [w.tons, w.price, g.damage, g.reload, g.speed];
+            let good = numbers.iter().all(|v| v.is_finite() && *v > 0.0)
+                && w.glyph.is_ascii_lowercase()
+                && self.weapons[..i].iter().all(|o| o.glyph != w.glyph)
+                && (1..=4).contains(&w.size)
+                && (1..=50).contains(&g.pellets)
+                && [g.spread, g.beam, g.charge]
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0);
+            if !good {
+                return Err(format!("weapons, {}: проверьте букву и числа", w.name));
             }
         }
         if w.crash_speed <= w.land_speed {

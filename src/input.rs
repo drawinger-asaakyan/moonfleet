@@ -32,6 +32,12 @@ pub enum Key {
     Fps,
     /// Меню с любого экрана.
     Menu,
+    /// Верфь: сборка своего корабля.
+    Yard,
+    /// Мостик: прогулка по кораблю.
+    Bridge,
+    /// Варп-прыжок к прицелу.
+    Warp,
     /// Ctrl+C: выход с любого экрана.
     Abort,
 }
@@ -55,6 +61,9 @@ fn map(code: KeyCode) -> Option<Key> {
             'v' | 'м' => Key::Mono,
             'g' | 'п' => Key::Pixels,
             'n' | 'т' => Key::NewGame,
+            'c' | 'с' => Key::Yard,
+            'b' | 'и' => Key::Bridge,
+            'x' | 'ч' => Key::Warp,
             '+' | '=' => Key::ZoomIn,
             '-' | '_' => Key::ZoomOut,
             // С зажатым Shift цифры приходят знаками.

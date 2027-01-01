@@ -2,6 +2,7 @@
 
 use crate::forge::{Levels, MAX_LEVEL};
 use crate::story::{Looks, LOOKS};
+use crate::yard::Art;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::ErrorKind;
@@ -27,6 +28,15 @@ pub struct Save {
     /// Облики собеседников.
     #[serde(default)]
     pub looks: Looks,
+    /// Чертёж, если корабль перестроен на верфи, и сколько трофеев в нём лежит.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fit: Art,
+    #[serde(default, skip_serializing_if = "nothing")]
+    pub invested: u32,
+}
+
+fn nothing(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Save {
@@ -41,6 +51,8 @@ impl Save {
             levels,
             talked,
             looks: Looks::default(),
+            fit: Art::new(),
+            invested: 0,
         }
     }
 
@@ -66,6 +78,10 @@ pub struct SeatSave {
     pub ship: String,
     pub levels: Levels,
     pub trophies: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fit: Art,
+    #[serde(default, skip_serializing_if = "nothing")]
+    pub invested: u32,
 }
 
 /// Ход совместной кампании. Файл лежит у обоих, у каждого со своей стороны.
@@ -111,6 +127,8 @@ impl CoopSave {
         let progress = (self.wave, self.kills, me.trophies);
         Save {
             looks: self.looks,
+            fit: me.fit.clone(),
+            invested: me.invested,
             ..Save::new(&me.ship, progress, me.levels, self.talked)
         }
     }
@@ -315,6 +333,7 @@ mod tests {
 
         let mut save = Save::new("Стриж", (7, 21, 130), [4, 0, 1, 2, 3, 0, 0, 1], true);
         save.looks = [0, 3, 1, 2];
+        (save.fit, save.invested) = (vec!["@O".into(), "VV".into()], 12);
         store(&file, &save).unwrap();
         store(&file, &save).unwrap();
         assert_eq!(load(&file), Ok(Some(save.clone())));

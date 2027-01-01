@@ -5,16 +5,19 @@ use crate::combat::Shell;
 use crate::config::Config;
 use crate::coop::{Act, Hold, Vote};
 use crate::effects::Rng;
-use crate::enemy::{Enemy, Origin};
+use crate::enemy::{rebuild, Enemy, Origin};
 use crate::forge::{self, Levels, MAX_LEVEL};
 use crate::fx::Fx;
 use crate::game::{shot, Game, Stage};
+use crate::livery::Livery;
 use crate::missile::Missile;
 use crate::physics::{Command, Ship, DT};
-use crate::ship::Design;
+use crate::ship::{Cut, Design};
 use crate::state::ShipState;
 use crate::story::{self, Talk};
+use crate::terrain::Patch;
 use crate::vec2::{v2, Vec2};
+use crate::yard::{self, Art};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -23,7 +26,7 @@ use std::net::SocketAddr;
 pub const PORT: u16 = 7777;
 const MAGIC: [u8; 2] = *b"MF";
 /// Меняется вместе с видом пакетов: разные версии игры не соединятся.
-const PROTO: u16 = 1;
+const PROTO: u16 = 4;
 /// Столько тишины, и бой замирает, с.
 const SILENCE: f64 = 1.0;
 /// Столько ждём напарника, прежде чем разрешить играть без него, с.
@@ -43,6 +46,8 @@ const COAST_TICKS: u32 = 30;
 /// Сколько эффектов в одном снимке и сколько хранить.
 const SENT_FX: usize = 100;
 const KEPT_FX: usize = 600;
+/// Кусков изрытого грунта в одном снимке: остальные придут со следующими.
+const SENT_PATCHES: usize = 10;
 /// Дальше мир вперёд не продлевается, шагов.
 const MAX_LEAD: f64 = 60.0;
 
@@ -208,6 +213,12 @@ struct Ticks {
     list: Vec<Tick>,
     /// Последний увиденный эффект.
     fx: u32,
+    /// Последняя увиденная правка грунта.
+    ground: u32,
+    /// Своя раскраска.
+    livery: Livery,
+    /// Свой чертёж для корабля с этим номером; пустой: заводской.
+    wish: (u8, Art),
     /// Задержка, которую намерил второй игрок, мс.
     ping: u16,
 }
@@ -223,6 +234,8 @@ enum StageState {
 struct SeatState {
     index: u8,
     levels: Levels,
+    fit: Art,
+    invested: u32,
     trophies: u32,
     banked: u32,
     vote: Vote,
@@ -235,6 +248,8 @@ struct SeatState {
 struct EnemyState {
     id: u32,
     origin: Origin,
+    /// Корабль разрублен: что от него осталось.
+    cut: Option<Cut>,
     ship: ShipState,
     lock: Option<Vec2>,
     burst: f32,
@@ -284,10 +299,14 @@ struct Snapshot {
     /// Номер первого эффекта в списке.
     fx_first: u32,
     fx: Vec<Fx>,
+    ground: Vec<Patch>,
+    /// Раскраска создателя.
+    livery: Livery,
 }
 
 impl Snapshot {
-    fn new(game: &Game, tick: u32, seen: u32, held: bool, fx: &VecDeque<(u32, Fx)>) -> Snapshot {
+    fn new(game: &Game, tick: u32, held: bool, peer: &Peer) -> Snapshot {
+        let (seen, fx) = (peer.seen, &peer.fx);
         let mate = game.mate.as_ref().expect("место напарника открыто");
         let short = |v: Option<f64>| v.map(|v| v as f32);
         let pair = |v: Option<(f64, f64)>| v.map(|(a, b)| (a as f32, b as f32));
@@ -315,6 +334,8 @@ impl Snapshot {
             you: SeatState {
                 index: mate.index as u8,
                 levels: mate.levels,
+                fit: mate.fit.clone(),
+                invested: mate.invested,
                 trophies: mate.trophies,
                 banked: mate.banked,
                 vote: mate.vote,
@@ -325,6 +346,8 @@ impl Snapshot {
             host: SeatState {
                 index: game.index as u8,
                 levels: game.levels,
+                fit: game.fit.clone(),
+                invested: game.invested,
                 trophies: game.trophies,
                 banked: game.checkpoint.2,
                 vote: game.vote,
@@ -336,6 +359,7 @@ impl Snapshot {
                 .map(|e| EnemyState {
                     id: e.id as u32,
                     origin: e.origin,
+                    cut: e.ship.design.cut.clone(),
                     ship: ShipState::new(&e.ship, false),
                     lock: e.lock,
                     burst: e.burst as f32,
@@ -362,6 +386,8 @@ impl Snapshot {
                 .collect(),
             fx_first: fx.front().map_or(0, |f| f.0),
             fx: fx.iter().take(SENT_FX).map(|f| f.1.clone()).collect(),
+            ground: game.terrain.news(peer.ground, SENT_PATCHES),
+            livery: game.livery,
         }
     }
 }
@@ -381,6 +407,8 @@ struct Peer {
     watch: u32,
     fx: VecDeque<(u32, Fx)>,
     fx_next: u32,
+    /// Какую правку грунта он уже видел.
+    ground: u32,
     ticks: Assembler,
 }
 
@@ -496,6 +524,7 @@ impl Host {
                         watch: 0,
                         fx: VecDeque::new(),
                         fx_next: 1,
+                        ground: 0,
                         ticks: Assembler::default(),
                     });
                     None
@@ -519,6 +548,14 @@ impl Host {
                 let fresh = (ticks.first..).zip(ticks.list).filter(|t| t.0 > last);
                 peer.queue.extend(fresh);
                 peer.fx.retain(|f| f.0 > ticks.fx);
+                peer.ground = ticks.ground;
+                if let Some(m) = &mut game.mate {
+                    m.livery = ticks.livery.checked();
+                    if m.wish.as_ref() != Some(&ticks.wish) {
+                        m.wish = Some(ticks.wish);
+                        m.refit_due = true;
+                    }
+                }
                 game.ping = Some(ticks.ping as f64);
                 self.waiting = false;
                 game.outbox.get_or_insert_default();
@@ -569,12 +606,13 @@ impl Host {
         }
         if let Some(peer) = self.peer.as_mut().filter(|_| game.mate_here()) {
             let (tick, acts) = peer.next();
-            for act in acts {
-                game.as_mate(|g| g.act(act));
-            }
+            // Прыгает туда, куда смотрел прицел в миг нажатия.
             if let Some(m) = &mut game.mate {
                 (m.cmd, m.trigger, m.aim_at) = (tick.command(), tick.trigger, Some(tick.aim));
                 m.shot_seed = peer.seen as u64;
+            }
+            for act in acts {
+                game.as_mate(|g| g.act(act));
             }
         }
         game.step(cmd);
@@ -599,7 +637,7 @@ impl Host {
             self.sent = now;
             self.snapshots += 1;
             let held = game.hold.is_some();
-            let snapshot = Snapshot::new(game, self.tick, peer.seen, held, &peer.fx);
+            let snapshot = Snapshot::new(game, self.tick, held, peer);
             let id = self.snapshots;
             let parts = cut(Kind::Snapshot, peer.token, self.id, id, &snapshot);
             out.extend(parts.into_iter().map(|bytes| (peer.addr, bytes)));
@@ -673,6 +711,10 @@ pub struct Guest {
     /// Время мира, который сейчас на экране, в шагах создателя.
     clock: f64,
     fx_seen: u32,
+    /// Последняя правка грунта от создателя, по его счёту.
+    ground: u32,
+    livery: Livery,
+    wish: (u8, Art),
     ping: f64,
     own: Drift,
     mate: Drift,
@@ -705,6 +747,9 @@ impl Guest {
             tick: 0,
             clock: 0.0,
             fx_seen: 0,
+            ground: 0,
+            livery: Livery::default(),
+            wish: Default::default(),
             ping: 0.0,
             own: Drift::default(),
             mate: Drift::default(),
@@ -780,6 +825,11 @@ impl Guest {
 
     /// Раз в кадр: решает, стоит игра или идёт. true: игрок решил продолжить один.
     pub fn update(&mut self, now: f64, game: &mut Game) -> bool {
+        self.livery = game.livery;
+        let own = game.designs.get(&game.base().name);
+        if self.wish.0 as usize != game.index || own.unwrap_or(&Art::new()) != &self.wish.1 {
+            self.wish = (game.index as u8, own.cloned().unwrap_or_default());
+        }
         let silent = now - self.heard;
         let alone = std::mem::take(&mut game.go_alone);
         if alone && self.synced {
@@ -837,11 +887,27 @@ impl Guest {
         if !matches!(game.stage, Stage::Fight) {
             return;
         }
+        let (quiet, from, ready) = (
+            !game.ship.charging(),
+            game.ship.pos,
+            game.ship.warp_cooldown <= 0.0,
+        );
         let shells = predict(game, self.seq, &tick);
-        for fx in shells.iter().flat_map(shot) {
+        if act == Some(Act::Warp) && ready && game.ship.warp_cooldown > 0.0 {
+            let (to, size) = (game.ship.pos, game.ship.design.radius);
+            game.play(Fx::Warp { from, to, size });
+        }
+        if let Some(fx) = game.hum(quiet) {
             game.play(fx);
         }
-        self.tracers.extend(shells);
+        for s in &shells {
+            for fx in shot(s, &game.terrain) {
+                game.play(fx);
+            }
+        }
+        // Луч бьёт сразу, лететь ему некуда.
+        self.tracers
+            .extend(shells.into_iter().filter(|s| s.beam <= 0.0));
         coast(game);
         self.fly_tracers(game);
         self.own.fade(&mut game.ship);
@@ -877,6 +943,14 @@ impl Guest {
         let known = |seat: &SeatState| {
             (seat.index as usize) < game.cfg.ships.len()
                 && seat.levels.iter().all(|&l| l <= MAX_LEVEL)
+                && {
+                    let base = &game.cfg.ships[seat.index as usize];
+                    let old = game.mate.as_ref().map(|m| &m.fit);
+                    // Проверять чертёж дорого, а меняется он редко.
+                    seat.fit == game.fit
+                        || Some(&seat.fit) == old
+                        || yard::faults(base, &seat.fit, &game.cfg).is_empty()
+                }
         };
         if !known(&s.you) || !known(&s.host) {
             return;
@@ -888,6 +962,14 @@ impl Guest {
         let behind = self.history.len() as f64;
         self.ping += (behind * DT * 1000.0 - self.ping) * 0.1;
         game.ping = Some(self.ping);
+
+        for patch in s.ground.iter().filter(|p| p.version > self.ground) {
+            game.terrain.lay(patch);
+        }
+        self.ground = s
+            .ground
+            .last()
+            .map_or(self.ground, |p| p.version.max(self.ground));
 
         // Общий ход игры.
         (game.wave, game.kills) = (s.wave as usize, s.kills);
@@ -907,9 +989,13 @@ impl Guest {
 
         // Корабли игроков.
         let seen = game.ship.pos;
-        let rebuilt = (game.index, game.levels) != (s.you.index as usize, s.you.levels) || first;
+        let rebuilt = (game.index, game.levels) != (s.you.index as usize, s.you.levels)
+            || game.fit != s.you.fit
+            || first;
+        game.invested = s.you.invested;
         if rebuilt {
             (game.index, game.levels) = (s.you.index as usize, s.you.levels);
+            game.fit = s.you.fit;
             game.refit();
         }
         s.you.ship.apply(&mut game.ship);
@@ -930,13 +1016,20 @@ impl Guest {
         }
         if let Some(mut m) = game.mate.take() {
             let seen = m.ship.pos;
-            if first || (m.index, m.levels) != (s.host.index as usize, s.host.levels) {
+            m.invested = s.host.invested;
+            let same = (m.index, m.levels) == (s.host.index as usize, s.host.levels);
+            if first || !same || m.fit != s.host.fit {
+                m.fit = s.host.fit;
                 (m.index, m.levels) = (s.host.index as usize, s.host.levels);
-                let plan = forge::apply(&game.cfg.ships[m.index], &m.levels);
+                let plan = forge::apply(
+                    &yard::build(&game.cfg.ships[m.index], &m.fit, &game.cfg),
+                    &m.levels,
+                );
                 m.ship = Ship::new(Design::new(&plan, &game.cfg), seen, &game.cfg);
             }
             s.host.ship.apply(&mut m.ship);
             (m.trophies, m.banked, m.vote) = (s.host.trophies, s.host.banked, s.host.vote);
+            m.livery = s.livery.checked();
             m.present = true;
             game.mate = Some(m);
             game.vote = s.you.vote;
@@ -947,17 +1040,22 @@ impl Guest {
             for state in s.enemies {
                 let id = state.id as u64;
                 let at = old.iter().position(|e| e.id == id);
-                let mut enemy = match at {
-                    Some(i) => old.swap_remove(i),
+                let before = at.map(|i| old.swap_remove(i));
+                let seen = before.as_ref().map(|e| e.ship.pos);
+                // Разрубленный корабль строится заново, уже куском.
+                let same = before.filter(|e| e.ship.design.cut == state.cut);
+                let mut enemy = match same {
+                    Some(enemy) => enemy,
                     None if (1..=game.cfg.enemies.len()).contains(&state.origin.kind) => {
-                        let design = state.origin.design(&game.cfg);
-                        let mut e = Enemy::new(Ship::new(design, Vec2::ZERO, &game.cfg), id);
+                        let ship = rebuild(state.origin, state.cut.as_ref(), &game.cfg);
+                        let Some(ship) = ship else { continue };
+                        let mut e = Enemy::new(ship, id);
                         e.origin = state.origin;
                         e
                     }
                     None => continue,
                 };
-                places.push((id, at.map(|_| enemy.ship.pos)));
+                places.push((id, seen));
                 if state.ship.apply(&mut enemy.ship) {
                     (enemy.lock, enemy.burst) = (state.lock, state.burst as f64);
                     game.enemies.push(enemy);
@@ -973,6 +1071,7 @@ impl Guest {
                     friendly: s.friendly,
                     owner: 0,
                     age: 0.0,
+                    beam: 0.0,
                 })
                 .collect();
             game.missiles = (s.missiles.into_iter())
@@ -1043,6 +1142,9 @@ impl Guest {
                     .map(|t| t.1)
                     .collect(),
                 fx: self.fx_seen,
+                ground: self.ground,
+                livery: self.livery,
+                wish: self.wish.clone(),
                 ping: self.ping as u16,
             };
             out.extend(cut(Kind::Ticks, self.token, host, self.packets, &ticks));
@@ -1061,6 +1163,9 @@ fn predict(game: &mut Game, seq: u32, tick: &Tick) -> Vec<Shell> {
     match tick.act {
         Some(Act::Computer) => game.ship.computer = !game.ship.computer,
         Some(Act::Engine(i)) => game.ship.toggle_engine(i as usize),
+        Some(Act::Warp) => {
+            game.jump(tick.aim);
+        }
         _ => {}
     }
     game.ship.step(tick.command(), &game.cfg, &game.terrain);

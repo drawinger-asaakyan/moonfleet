@@ -4,7 +4,7 @@ use crate::combat::lead;
 use crate::config::{Config, Tactic};
 use crate::effects::Rng;
 use crate::physics::{Command, Ship, DT};
-use crate::ship::Design;
+use crate::ship::{Cut, Design};
 use crate::terrain::Terrain;
 use crate::vec2::{v2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -40,12 +40,23 @@ impl Origin {
     }
 }
 
+/// Корабль врага или его кусок по описанию. `None`: описание не подходит.
+pub fn rebuild(origin: Origin, cut: Option<&Cut>, cfg: &Config) -> Option<Ship> {
+    let mut design = origin.design(cfg);
+    if let Some(cut) = cut {
+        design = Design::part(&design.shared(), cut.clone())?;
+    }
+    Some(Ship::new(design, Vec2::ZERO, cfg))
+}
+
 pub struct Enemy {
     /// По номеру врага находят ракеты.
     pub id: u64,
     pub ship: Ship,
     pub rng: Rng,
     pub origin: Origin,
+    /// Какого корабля это кусок. Куски одного корабля друг друга не бьют.
+    pub kin: u64,
     /// За кем охотится: 0 создатель игры, 1 его напарник.
     pub prey: Option<u64>,
     /// Уже посчитан сбитым.
@@ -88,6 +99,7 @@ impl Enemy {
             ship,
             rng: Rng::new(seed),
             origin: Origin::default(),
+            kin: seed,
             prey: None,
             counted: false,
             wreck_time: 0.0,

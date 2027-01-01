@@ -15,12 +15,15 @@ pub struct ShipState {
     flags: u8,
     /// Тяга в сотых долях и угол сопла в сотых радиана.
     engines: Vec<(u8, i8, bool)>,
-    guns: Vec<f32>,
+    /// Угол ствола и сколько секунд копится луч.
+    guns: Vec<(f32, f32)>,
     /// Прочность модулей в долях от полной.
     hp: Vec<u8>,
     /// Разбитые модули, по биту на каждый.
     destroyed: Vec<u8>,
     ammo: u32,
+    /// Снаряды в погребах отдельных орудий.
+    rounds: Vec<u32>,
     missiles: u32,
     shield: f32,
     shield_flash: f32,
@@ -33,8 +36,8 @@ struct Fine {
     /// Тяга, угол, сколько отказ ещё не замечен, заказанная сила.
     engines: Vec<(f32, f32, f32, Vec2)>,
     cooldowns: Vec<f32>,
-    /// Ракета, щит, грунт, воздух, удар.
-    timers: [f32; 5],
+    /// Ракета, щит, грунт, воздух, удар, варп.
+    timers: [f32; 6],
 }
 
 impl ShipState {
@@ -60,10 +63,13 @@ impl ShipState {
             engines: (s.engines.iter())
                 .map(|e| ((e.level * 100.0) as u8, (e.angle * 100.0) as i8, e.broken))
                 .collect(),
-            guns: s.guns.iter().map(|g| g.angle as f32).collect(),
+            guns: (s.guns.iter())
+                .map(|g| (g.angle as f32, g.charge as f32))
+                .collect(),
             hp: (0..s.hp.len()).map(share).collect(),
             destroyed,
             ammo: s.ammo,
+            rounds: s.guns.iter().map(|g| g.ammo).collect(),
             missiles: s.missiles,
             shield: s.shield as f32,
             shield_flash: s.shield_flash as f32,
@@ -81,6 +87,7 @@ impl ShipState {
                     s.ground_time,
                     s.air_time,
                     s.hit_cooldown,
+                    s.warp_cooldown,
                 ]
                 .map(|v| v as f32),
             }),
@@ -97,9 +104,10 @@ impl ShipState {
             self.shield,
             self.shield_flash,
         ];
-        numbers.extend(&self.guns);
+        numbers.extend(self.guns.iter().flat_map(|g| [g.0, g.1]));
         let mut same = self.engines.len() == s.engines.len()
             && self.guns.len() == s.guns.len()
+            && self.rounds.len() == s.guns.len()
             && self.hp.len() == s.hp.len()
             && self.destroyed.len() == s.destroyed.len().div_ceil(8);
         if let Some(f) = &self.fine {
@@ -129,9 +137,11 @@ impl ShipState {
                 ..*e
             };
         }
-        for (g, &angle) in s.guns.iter_mut().zip(&self.guns) {
+        for ((g, &(angle, charge)), &ammo) in s.guns.iter_mut().zip(&self.guns).zip(&self.rounds) {
             *g = Gun {
                 angle: angle as f64,
+                ammo,
+                charge: charge as f64,
                 ..*g
             };
         }
@@ -150,8 +160,9 @@ impl ShipState {
             for (g, &cooldown) in s.guns.iter_mut().zip(&f.cooldowns) {
                 g.cooldown = cooldown as f64;
             }
-            let [missile, shield, ground, air, hit] = f.timers.map(|v| v as f64);
+            let [missile, shield, ground, air, hit, warp] = f.timers.map(|v| v as f64);
             (s.missile_cooldown, s.shield_wait) = (missile, shield);
+            s.warp_cooldown = warp;
             (s.ground_time, s.air_time, s.hit_cooldown) = (ground, air, hit);
         }
         true

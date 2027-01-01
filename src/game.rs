@@ -1,20 +1,25 @@
 use crate::audio::{Cue, Sound};
 use crate::collision::collide;
-use crate::combat::Shell;
+use crate::combat::{beam_end, Shell};
 use crate::config::{Config, Pixels, ShipConfig, ZOOM_STEPS};
 use crate::coop::{Act, Hold, Mate, Vote};
+use crate::drill::{Conduct, Session};
 use crate::effects::{Effects, Rng};
 use crate::enemy::{Enemy, Origin};
 use crate::forge::{self, Levels, ALL};
 use crate::fx::{Fx, To};
 use crate::input::Key;
+use crate::livery::Livery;
 use crate::missile::{passes, Missile, BLAST};
 use crate::physics::{Command, Event, Ship, DT};
 use crate::save::Save;
+use crate::settings::Designs;
 use crate::ship::Design;
+use crate::slash::Slash;
 use crate::story::{self, Looks, Talk, LOOKS};
 use crate::terrain::Terrain;
 use crate::vec2::{v2, Vec2};
+use crate::yard::{self, Art};
 
 /// Сколько висит надпись «выход из боя» до рестарта.
 const LEFT_BATTLE_SECONDS: f64 = 2.5;
@@ -72,6 +77,8 @@ pub struct Game {
     pub wave_banner: f64,
     /// Полёт без врагов.
     pub training: bool,
+    /// Идёт тренировка в ангаре.
+    pub drill: Option<Session>,
     /// Нажат спуск.
     pub trigger: bool,
     /// Дрожь экрана от взрывов, м.
@@ -97,6 +104,16 @@ pub struct Game {
     pub levels: Levels,
     /// Облики собеседников: выбор игрока, новая кампания его не сбрасывает.
     pub looks: Looks,
+    /// Раскраска своего корабля, хранится в настройках.
+    pub livery: Livery,
+    /// Чертёж, по которому построен корабль; пустой: заводской.
+    pub fit: Art,
+    /// Трофеи, вложенные в чертёж: при разборке вернутся.
+    pub invested: u32,
+    /// Пора сверить корабль с чертежом игрока.
+    pub(crate) refit_due: bool,
+    /// Чертежи этого игрока, хранятся в настройках.
+    pub designs: Designs,
     /// Волна отбита: сколько осталось до разговора.
     pub(crate) interlude: Option<f64>,
     /// Волна, счёт и трофеи к началу волны: сюда возвращает повтор.
@@ -119,7 +136,7 @@ pub struct Game {
     /// Места временно поменяны: `ship` и остальное принадлежит напарнику.
     pub(crate) swapped: bool,
     /// Прицел в мировых координатах, если он пришёл по сети.
-    pub(crate) aim_at: Option<Vec2>,
+    pub aim_at: Option<Vec2>,
     pub vote: Vote,
     /// Что показать напарнику; `None`: некому.
     pub(crate) outbox: Option<Vec<Fx>>,
@@ -165,6 +182,7 @@ impl Game {
             next_wave: None,
             wave_banner: 0.0,
             training: false,
+            drill: None,
             trigger: false,
             shake: 0.0,
             missiles: Vec::new(),
@@ -180,6 +198,11 @@ impl Game {
             trophies: 0,
             levels: Levels::default(),
             looks: Looks::default(),
+            livery: Livery::default(),
+            fit: Art::new(),
+            invested: 0,
+            refit_due: false,
+            designs: Designs::new(),
             interlude: None,
             checkpoint: (0, 0, 0),
             fps: None,
@@ -213,13 +236,16 @@ impl Game {
         self.training = false;
         self.levels = Levels::default();
         (self.trophies, self.wave, self.kills) = (0, 0, 0);
+        (self.fit, self.invested, self.refit_due) = (Art::new(), 0, true);
         (self.interlude, self.next_wave) = (None, Some(0.0));
         if let Some(m) = &mut self.mate {
             (m.levels, m.trophies, m.banked) = (Levels::default(), 0, 0);
+            (m.fit, m.invested, m.refit_due) = (Art::new(), 0, true);
             self.coop_id = crate::net::random() as u32;
         }
         self.restart();
         self.talk();
+        self.visit_yard();
     }
 
     /// Что записать, чтобы продолжить в другой раз. Вне кампании нечего.
@@ -229,6 +255,8 @@ impl Game {
         let looks = self.looks;
         (self.campaign && self.mate.is_none() && !self.guest).then(|| Save {
             looks,
+            fit: self.fit.clone(),
+            invested: self.invested,
             ..Save::new(ship, progress, self.levels, talked)
         })
     }
@@ -251,9 +279,14 @@ impl Game {
         (self.campaign, self.training) = (true, false);
         let known = self.cfg.ships.iter().position(|s| s.name == save.ship);
         self.index = known.unwrap_or(0);
+        (self.fit, self.invested) = (save.fit.clone(), save.invested);
         (self.levels, self.looks) = (save.levels, save.looks);
         (self.wave, self.kills, self.trophies) = (save.wave, save.kills, save.trophies);
         (self.interlude, self.next_wave) = (None, Some(0.0));
+        // Корабли или орудия в config.toml могли поменяться.
+        if known.is_none() || !yard::faults(self.base(), &self.fit, &self.cfg).is_empty() {
+            self.strip();
+        }
         self.restart();
         if save.talked {
             self.end_talk();
@@ -268,6 +301,7 @@ impl Game {
         self.cfg = cfg;
         self.epoch += 1;
         (self.index, self.levels) = (0, Levels::default());
+        (self.fit, self.invested) = (Art::new(), 0);
         self.mate = None;
         self.acts.clear();
         self.restart();
@@ -296,15 +330,118 @@ impl Game {
         }
     }
 
+    /// Номер выбранного корабля в `cfg.ships`.
+    pub fn ship_index(&self) -> usize {
+        self.index
+    }
+
     /// Описание выбранного корабля до улучшений.
     pub fn base(&self) -> &ShipConfig {
         &self.cfg.ships[self.index]
     }
 
+    /// Корабль по чертежу, без улучшений кузни.
+    pub fn hull(&self) -> ShipConfig {
+        yard::build(self.base(), &self.fit, &self.cfg)
+    }
+
+    /// Корабль, каким он выйдет в бой.
+    fn plan(&self) -> ShipConfig {
+        forge::apply(&self.hull(), &self.levels)
+    }
+
+    /// Трофеи уходят в чертёж или возвращаются из него, в том числе в счёт на начало волны.
+    fn invest(&mut self, sum: u32) {
+        let back = self.invested as i64 - sum as i64;
+        for purse in [&mut self.trophies, &mut self.checkpoint.2] {
+            *purse = (*purse as i64 + back).max(0) as u32;
+        }
+        self.invested = sum;
+    }
+
+    /// Разбирает переделки: снова заводской корабль, трофеи возвращаются.
+    pub(crate) fn strip(&mut self) {
+        self.invest(0);
+        self.fit.clear();
+    }
+
+    /// Какой чертёж игрок приготовил для нынешнего корабля.
+    /// `None`: напарник его ещё не прислал.
+    fn wanted_fit(&self) -> Option<Art> {
+        let theirs = self.mate.as_ref().filter(|_| self.swapped);
+        let art = match theirs {
+            Some(m) => {
+                let ours = |w: &&(u8, Art)| w.0 as usize == self.index;
+                m.wish.as_ref().filter(ours)?.1.clone()
+            }
+            None => (self.designs.get(&self.base().name).cloned()).unwrap_or_default(),
+        };
+        // В ангаре орудие берут на пробу.
+        let trial = self.drill.as_ref().and_then(|s| s.drill.weapon);
+        let art = match trial {
+            Some(w) => yard::rearm(self.base(), &art, &self.cfg.weapons[w], &self.cfg),
+            None => art,
+        };
+        Some(if yard::stock(self.base(), &art) {
+            Art::new()
+        } else {
+            art
+        })
+    }
+
+    /// Посреди волны корабль не перестраивают.
+    pub(crate) fn docked(&self) -> bool {
+        let fighting = matches!(self.stage, Stage::Fight) && self.next_wave.is_none();
+        !fighting || self.training || self.cfg.battle.waves.is_empty()
+    }
+
+    /// Перестраивает корабль по чертежу игрока, если пора и если хватает трофеев.
+    pub(crate) fn visit_yard(&mut self) {
+        if self.guest || !self.refit_due || !self.docked() {
+            return;
+        }
+        self.refit_due = false;
+        let Some(art) = self.wanted_fit().filter(|a| *a != self.fit) else {
+            return;
+        };
+        if !yard::faults(self.base(), &art, &self.cfg).is_empty() {
+            return self.tell("ЧЕРТЁЖ НЕ ГОДИТСЯ. КОРАБЛЬ ПРЕЖНИЙ");
+        }
+        let price = match self.campaign {
+            true => yard::surcharge(self.base(), &art, &self.cfg),
+            false => 0,
+        };
+        let purse = self.trophies + self.invested;
+        if price > purse {
+            let lack = price - purse;
+            return self.tell(format!("НА ЧЕРТЁЖ НЕ ХВАТАЕТ ТРОФЕЕВ: {lack}"));
+        }
+        self.invest(price);
+        self.fit = art;
+        self.refit();
+        self.emit(self.own_cue(Sound::Anvil, 1.0), To::Me);
+        self.tell("ВЕРФЬ: КОРАБЛЬ СОБРАН ПО ЧЕРТЕЖУ");
+    }
+
+    /// Игрок закончил чертёж. Одиночную волну перестройка начинает заново.
+    pub fn order_refit(&mut self) {
+        self.refit_due = true;
+        if self.guest || self.wanted_fit().is_none_or(|a| a == self.fit) {
+            return;
+        }
+        if !self.docked() {
+            if self.mate.is_some() {
+                return self.tell("КОРАБЛЬ ПЕРЕСОБЕРУТ ПОСЛЕ ВОЛНЫ");
+            }
+            self.restart();
+        }
+        self.visit_yard();
+    }
+
     /// Ставит улучшения на корабль, не сдвигая его с места.
     pub(crate) fn refit(&mut self) {
         let old = &self.ship;
-        let design = Design::new(&forge::apply(self.base(), &self.levels), &self.cfg);
+        let design = Design::new(&self.plan(), &self.cfg);
         let mut ship = Ship::new(design, old.pos, &self.cfg);
         (ship.vel, ship.angle, ship.spin) = (old.vel, old.angle, old.spin);
         ship.computer = old.computer;
@@ -400,8 +537,11 @@ impl Game {
 
     pub fn restart(&mut self) {
         self.respawn();
+        self.terrain.heal();
         self.as_mate(|g| g.respawn());
         self.effects.particles.clear();
+        self.effects.beams.clear();
+        self.effects.rifts.clear();
         self.enemies.clear();
         self.shells.clear();
         self.missiles.clear();
@@ -427,10 +567,10 @@ impl Game {
     /// Новый целый корабль на старте.
     pub(crate) fn respawn(&mut self) {
         let computer = self.ship.computer;
-        let design = forge::apply(self.base(), &self.levels);
+        let design = self.plan();
         // Вдвоём встают по сторонам от середины.
         let offset = match (&self.mate, self.swapped) {
-            (None, _) => 0.0,
+            (None, _) => self.drill_offset().unwrap_or(0.0),
             (_, false) => -40.0,
             (_, true) => 40.0,
         };
@@ -470,11 +610,17 @@ impl Game {
 
     /// Взрыв: огонь, звук и дрожь экрана.
     fn explode(&mut self, at: Vec2, drift: Vec2, size: f64) {
+        // Взрыв у самого грунта роет воронку: чем выше он был, тем она меньше.
+        let (r, high) = (size * 0.9, at.y - self.terrain.height(at.x));
+        if high < r {
+            let r = (r * r - high.max(0.0).powi(2)).sqrt();
+            self.terrain.crater(at.x, r, 1.0);
+        }
         self.emit(Fx::Explode { at, drift, size }, To::All);
     }
 
     /// Показывает здесь и откладывает для напарника.
-    fn emit(&mut self, fx: Fx, to: To) {
+    pub(crate) fn emit(&mut self, fx: Fx, to: To) {
         let theirs = to == To::All || (to == To::Me && self.swapped);
         let ours = to != To::Me || !self.swapped;
         if let Some(outbox) = self.outbox.as_mut().filter(|_| theirs) {
@@ -498,6 +644,15 @@ impl Game {
             Fx::Sparks { at, back, amount } => self.effects.sparks(at, back, amount as usize),
             Fx::Flash { at, vel } => self.effects.flash(at, vel),
             Fx::Shake { at, power } => self.shake_from(at, power),
+            Fx::Beam { from, to } => {
+                self.effects.beam(from, to);
+                self.hear(Sound::Beam, from, 1.0);
+                self.shake_from(from, 0.9);
+            }
+            Fx::Warp { from, to, size } => {
+                self.effects.warp(from, to, size);
+                self.hear(Sound::Warp, to, 1.0);
+            }
             Fx::Say(text) => {
                 self.log.push((self.time, text));
                 if self.log.len() > 8 {
@@ -548,8 +703,14 @@ impl Game {
             Key::NextShip | Key::PrevShip => {
                 let n = self.cfg.ships.len();
                 let step = if key == Key::NextShip { 1 } else { n - 1 };
+                self.strip();
                 self.index = (self.index + step) % n;
+                if let Some(s) = &mut self.drill {
+                    s.drill.ship = self.index;
+                }
                 self.restart();
+                self.refit_due = true;
+                self.visit_yard();
                 let about = self.cfg.ships[self.index].about.clone();
                 if !about.is_empty() {
                     self.report(about);
@@ -565,6 +726,7 @@ impl Game {
                 self.zoom = *farther.unwrap_or(&self.zoom);
             }
             Key::Missile => self.launch_missile(),
+            Key::Warp => self.warp(),
             Key::Mute => self.muted = !self.muted,
             Key::Mono => self.mono = !self.mono,
             Key::Pixels => {
@@ -574,6 +736,8 @@ impl Game {
                     Pixels::Half | Pixels::Auto => Pixels::Octant,
                 }
             }
+            // В ангаре и так тренировка.
+            Key::Training if self.drill.is_some() => {}
             Key::Training => {
                 self.training = !self.training;
                 self.restart();
@@ -584,6 +748,7 @@ impl Game {
             }
             Key::Fps => self.fps = self.fps.xor(Some(0.0)),
             Key::Fire | Key::Confirm | Key::NewGame | Key::Abort | Key::Menu => {}
+            Key::Yard | Key::Bridge => {}
             Key::Up | Key::Down | Key::Left | Key::Right | Key::Boost => {}
         }
     }
@@ -599,6 +764,8 @@ impl Game {
         }
         self.tick_scene();
         self.settle_votes();
+        self.visit_yard();
+        self.as_mate(|g| g.visit_yard());
         if !matches!(self.stage, Stage::Fight) {
             return;
         }
@@ -641,7 +808,9 @@ impl Game {
         if let Some(Event::Hit(_, speed)) = event {
             self.hit = Some((speed, 2.0));
         }
-        self.show(event, self.ship.pos);
+        let (at, radius) = (self.ship.pos, self.ship.design.radius);
+        self.show(event, at, radius);
+        plough(&mut self.terrain, &self.ship);
     }
 
     /// Время сцены и голос собеседника.
@@ -660,14 +829,19 @@ impl Game {
         }
     }
 
-    /// Искры и взрывы от удара о грунт.
-    fn show(&mut self, event: Option<Event>, ship: Vec2) {
+    /// Искры, взрывы и воронка от удара корабля радиуса `radius` о грунт.
+    fn show(&mut self, event: Option<Event>, ship: Vec2, radius: f64) {
         match event {
             Some(Event::Hit(at, speed)) => {
+                self.terrain
+                    .crater(at.x, 1.5 + speed * 0.15 + radius * 0.05, 0.5);
                 self.burst(at, 30, speed);
                 self.cue(Sound::Crunch((speed / 15.0) as f32), at, 0.8);
             }
             Some(Event::Crash(at)) => {
+                // Корпус вминает грунт под собой, а не только там, где коснулся первым.
+                let x = (at.x + ship.x) / 2.0;
+                self.terrain.crater(x, 4.0 + radius * 0.45, 0.9);
                 self.burst(at, 80, 18.0);
                 self.explode(ship, Vec2::ZERO, 12.0);
                 self.cue(Sound::Crunch(1.0), at, 1.0);
@@ -764,7 +938,7 @@ impl Game {
                 }
                 return false;
             }
-            if to.y <= self.terrain.height(to.x) || m.expired() {
+            if self.terrain.blocks(to) || m.expired() {
                 self.explode(to, Vec2::ZERO, 5.0);
                 return false;
             }
@@ -786,7 +960,10 @@ impl Game {
         for i in 0..self.enemies.len() {
             let (head, tail) = self.enemies.split_at_mut(i);
             let Enemy {
-                ship: own, impact, ..
+                ship: own,
+                impact,
+                kin,
+                ..
             } = &mut tail[0];
             for (ship, hit) in seats(&mut self.ship, &mut self.hit, &mut self.mate) {
                 let Some(ram) = collide(ship, own) else {
@@ -801,7 +978,8 @@ impl Game {
                 }
                 rams.push(ram);
             }
-            rams.extend(head.iter_mut().filter_map(|e| collide(&mut e.ship, own)));
+            let others = head.iter_mut().filter(|e| e.kin != *kin);
+            rams.extend(others.filter_map(|e| collide(&mut e.ship, own)));
         }
         for ram in rams.into_iter().filter(|r| r.speed > 1.5) {
             self.burst(ram.at, 6 + ram.speed as u16, ram.speed);
@@ -878,7 +1056,11 @@ impl Game {
     fn battle(&mut self) {
         let gravity = self.cfg.world.gravity;
         let aim = self.aim_point();
+        let quiet = !self.ship.charging();
         let mut fired = (self.ship).operate_guns(aim, self.trigger, gravity, true, &mut self.rng);
+        if let Some(fx) = self.hum(quiet) {
+            self.emit(fx, To::All);
+        }
         for ship in std::iter::once(&self.ship).chain(partner(&self.mate)) {
             self.effects.smoulder(ship);
             self.effects.dust(ship, &self.terrain);
@@ -886,7 +1068,12 @@ impl Game {
         let seed = self.mate.as_ref().map_or(0, |m| m.shot_seed);
         let helped = self.as_mate(|g| {
             let (aim, mut rng) = (g.aim_point(), Rng::new(seed));
-            (g.ship).operate_guns(aim, g.trigger, gravity, true, &mut rng)
+            let quiet = !g.ship.charging();
+            let fired = (g.ship).operate_guns(aim, g.trigger, gravity, true, &mut rng);
+            if let Some(fx) = g.hum(quiet) {
+                g.emit(fx, To::Here);
+            }
+            fired
         });
         fired.extend(
             helped
@@ -906,7 +1093,13 @@ impl Game {
             let locked = enemy.lock.is_some();
             enemy.prey = self.prey(enemy.prey, enemy.ship.pos);
             let target = self.player(enemy.prey).unwrap_or(&self.ship);
-            let orders = enemy.decide(target, &friends, &self.cfg, &self.terrain);
+            let mut orders = enemy.decide(target, &friends, &self.cfg, &self.terrain);
+            if let Some(s) = &self.drill {
+                s.tame(&mut orders);
+                if s.drill.conduct != Conduct::Fight {
+                    enemy.lock = None;
+                }
+            }
             if enemy.lock.is_some() && !locked {
                 self.cue(Sound::Alarm, enemy.ship.pos, 0.6);
             }
@@ -929,7 +1122,8 @@ impl Game {
             }
             // Погибший корабль рвётся на лету.
             let ship = &enemy.ship;
-            if ship.dead && !ship.crashed && self.rng.unit() < DT * 5.0 {
+            let often = if ship.design.cut.is_some() { 1.5 } else { 5.0 };
+            if ship.dead && !ship.crashed && self.rng.unit() < DT * often {
                 let r = ship.design.radius * 0.6;
                 let at = ship.pos + v2(self.rng.range(-r, r), self.rng.range(-r, r) * 0.5);
                 self.explode(at, ship.vel, 3.0);
@@ -944,7 +1138,9 @@ impl Game {
                 if let Some(m) = &mut self.mate {
                     m.trophies += ship.design.cfg.bounty;
                 }
-                self.explode(ship.pos, ship.vel, 9.0);
+                // Разрубленный не тонет в огне: должно быть видно, как расходятся половины.
+                let size = if ship.design.cut.is_some() { 2.5 } else { 9.0 };
+                self.explode(ship.pos, ship.vel, size);
                 self.report("ЕРЕТИК ПОВЕРЖЕН. СЛАВА ОМНИССИИ");
                 let power = ship.design.cfg.warhead;
                 if power > 0.0 {
@@ -954,7 +1150,8 @@ impl Game {
                     enemy.wreck_time = f64::INFINITY;
                 }
             }
-            self.show(event, enemy.ship.pos);
+            self.show(event, enemy.ship.pos, enemy.ship.design.radius);
+            plough(&mut self.terrain, &enemy.ship);
         }
         enemies.retain(|e| e.wreck_time < WRECK_SECONDS);
         self.enemies = enemies;
@@ -969,17 +1166,119 @@ impl Game {
         for s in &fired {
             // Свои выстрелы второй игрок уже увидел.
             let to = if s.owner == 1 { To::Here } else { To::All };
-            for fx in shot(s) {
+            for fx in shot(s, &self.terrain) {
                 self.emit(fx, to);
             }
         }
-        self.shells.extend(fired);
+        let (beams, shells): (Vec<Shell>, Vec<Shell>) = fired.iter().partition(|s| s.beam > 0.0);
+        beams.into_iter().for_each(|s| self.lance(s));
+        self.shells.extend(shells);
         self.fly_shells(gravity);
         self.fly_missiles(gravity);
         self.ram();
         self.report_losses();
         self.as_mate(|g| g.report_losses());
         self.run_waves();
+        self.run_drill();
+    }
+
+    /// Вой лазера, который только что начал копить заряд.
+    pub(crate) fn hum(&self, quiet: bool) -> Option<Fx> {
+        let gun = (0..self.ship.guns.len()).find(|&i| self.ship.guns[i].charge > 0.0);
+        let time = self.ship.design.guns[gun.filter(|_| quiet)?].gun.charge;
+        Some(self.own_cue(Sound::Charge(time as f32), 0.8))
+    }
+
+    /// Луч бьёт сразу на всю длину и режет всех на пути, ближних первыми.
+    pub(crate) fn lance(&mut self, shot: Shell) {
+        let dir = shot.vel * (1.0 / shot.vel.len());
+        let from = shot.pos;
+        let to = beam_end(from, dir, shot.beam, &self.terrain);
+        // Чужие ракеты на пути сгорают.
+        let (burnt, rest) = (std::mem::take(&mut self.missiles).into_iter())
+            .partition(|m| m.friendly != shot.friendly && passes(from, to, m.pos, 3.0));
+        self.missiles = rest;
+        let burnt: Vec<Missile> = burnt;
+        for m in burnt {
+            self.explode(m.pos, Vec2::ZERO, 4.0);
+        }
+
+        let mut power = shot.damage;
+        if shot.friendly {
+            let mut enemies = std::mem::take(&mut self.enemies);
+            let mut order: Vec<usize> = (0..enemies.len()).collect();
+            let far = |e: &Enemy| (e.ship.pos - from).dot(dir);
+            order.sort_by(|&a, &b| far(&enemies[a]).total_cmp(&far(&enemies[b])));
+            for i in order {
+                let enemy = &mut enemies[i];
+                if power <= 0.0 || enemy.ship.crashed {
+                    continue;
+                }
+                let Some(mut slash) = enemy.ship.slice(from, to, power) else {
+                    continue;
+                };
+                power = slash.rest;
+                let severed = enemy.ship.sever(&mut slash);
+                let (drift, origin, kin) = (enemy.ship.vel, enemy.origin, enemy.kin);
+                let cut = !severed.parts.is_empty();
+                for part in severed.parts {
+                    let mut piece = Enemy::new(part, self.next_id);
+                    self.next_id += 1;
+                    (piece.origin, piece.counted, piece.kin) = (origin, true, kin);
+                    enemies.push(piece);
+                }
+                for at in severed.crumbs {
+                    self.burst(at, 12, 14.0);
+                }
+                self.scorch(&slash, dir, drift, cut);
+                if cut {
+                    let middle = slash.melted[slash.melted.len() / 2];
+                    self.cue(Sound::Crunch(1.0), middle, 1.0);
+                    self.jolt(middle, 2.2);
+                    self.report("КРИТИЧЕСКИЙ РЕЗ: КОРАБЛЬ РАЗРУБЛЕН");
+                } else if slash.critical {
+                    self.report("КРИТИЧЕСКОЕ ПОПАДАНИЕ");
+                }
+            }
+            self.enemies = enemies;
+        } else {
+            let mut slashes = Vec::new();
+            for ship in players(&mut self.ship, &mut self.mate).filter(|s| !s.crashed) {
+                if let Some(slash) = ship.slice(from, to, power) {
+                    power = slash.rest;
+                    slashes.push((slash, ship.vel));
+                }
+            }
+            for (slash, drift) in slashes {
+                self.scorch(&slash, dir, drift, false);
+            }
+        }
+        if self.terrain.blocks(to) {
+            self.sparks(to, self.terrain.normal(to.x), 14);
+            if to.y <= self.terrain.height(to.x) {
+                self.terrain.crater(to.x, 2.6, 1.0);
+            }
+            let (at, drift, size) = (to, Vec2::ZERO, 1.5);
+            self.emit(Fx::Puff { at, drift, size }, To::All);
+        }
+    }
+
+    /// Огонь и искры вдоль прожжённого пути.
+    fn scorch(&mut self, slash: &Slash, dir: Vec2, drift: Vec2, cut: bool) {
+        let step = slash.melted.len().div_ceil(7).max(1);
+        for &at in slash.melted.iter().step_by(step) {
+            self.sparks(at, -dir, 6);
+            let size = if cut { 0.7 } else { 1.4 };
+            self.emit(Fx::Puff { at, drift, size }, To::All);
+        }
+        if let Some(&at) = slash.melted.first() {
+            self.cue(Sound::Hit, at, 1.0);
+        }
+        // Баки рвутся, но обломки за огнём должны быть видны.
+        let (most, size) = if cut { (3, 2.5) } else { (usize::MAX, 5.0) };
+        for &blast in slash.blasts.iter().take(most) {
+            self.explode(blast, drift, size);
+        }
     }
 
     fn fly_shells(&mut self, gravity: f64) {
@@ -1024,8 +1323,15 @@ impl Game {
                 }
                 return false;
             }
+            if self.terrain.walled(to) {
+                self.sparks(from, -shell.vel * (1.0 / shell.vel.len()), 5);
+                return false;
+            }
             if to.y <= self.terrain.height(to.x) {
                 self.sparks(to, self.terrain.normal(to.x), 5);
+                // Калибр виден по воронке.
+                self.terrain
+                    .crater(to.x, 1.2 + shell.damage.sqrt() * 0.2, 0.8);
                 return false;
             }
             !shell.expired()
@@ -1174,7 +1480,17 @@ impl Game {
         let mut goal = ship.pos + v2(limit(shift.x, size.x * 0.33), limit(shift.y, size.y * 0.3));
         // Не тратим экран на подземелье.
         goal.y = goal.y.max(size.y / 2.0 - 6.0);
-        goal
+        match self.terrain.hall {
+            Some(hall) => crate::hall::frame(goal, hall, size),
+            None => goal,
+        }
+    }
+}
+
+/// Скользящий по грунту корпус оставляет борозду.
+fn plough(terrain: &mut Terrain, ship: &Ship) {
+    if let Some((x, speed)) = ship.scrape {
+        terrain.scrape(x, 1.6, (speed * 0.002).min(0.04));
     }
 }
 
@@ -1205,8 +1521,15 @@ fn seats<'a>(
 }
 
 /// Вспышка и звук выстрела.
-pub(crate) fn shot(s: &Shell) -> [Fx; 2] {
+pub(crate) fn shot(s: &Shell, terrain: &Terrain) -> [Fx; 2] {
     let gain = 0.3 + s.damage * 0.006;
+    if s.beam > 0.0 {
+        let dir = s.vel * (1.0 / s.vel.len());
+        let (at, from) = (s.pos, s.pos);
+        let to = beam_end(from, dir, s.beam, terrain);
+        let vel = Vec2::ZERO;
+        return [Fx::Flash { at, vel }, Fx::Beam { from, to }];
+    }
     [
         Fx::Flash {
             at: s.pos,
@@ -1283,6 +1606,7 @@ mod tests {
             friendly: true,
             owner: 0,
             age: 0.0,
+            beam: 0.0,
         });
         run(&mut g, Command::default(), 0.05);
         assert!(g.missiles.is_empty() && g.shells.is_empty());
@@ -1539,6 +1863,50 @@ mod tests {
         assert_eq!((after.wave, after.enemies.len()), (2, 3));
     }
 
+    /// Корабль с лазером держит спуск, пока луч не разрубит цель.
+    #[test]
+    fn beam_cuts_a_ship_and_the_kill_counts_once() {
+        let mut g = Game::new(Config::parse(DEFAULT).unwrap(), (150, 45));
+        let weapon = g.cfg.weapons.iter().position(|w| w.gun.beam > 0.0);
+        g.enter_hall(crate::drill::Drill {
+            ship: 1,
+            weapon,
+            foe: 2,
+            count: 1,
+            ..Default::default()
+        });
+        (0..30).for_each(|_| g.step(Command::default()));
+        let tank = |s: &Ship| {
+            let m = s
+                .design
+                .modules
+                .iter()
+                .find(|m| m.kind == crate::ship::ModuleKind::Tank);
+            s.to_world(m.unwrap().pos + v2(1.0, 0.0))
+        };
+        g.aim_at = Some(tank(&g.enemies[0].ship));
+        g.trigger = true;
+        let mut shots = 0;
+        for _ in 0..12 * crate::physics::TICK_HZ {
+            g.step(Command::default());
+            shots = shots.max(g.effects.beams.len());
+            if g.kills > 0 {
+                break;
+            }
+        }
+        g.trigger = false;
+        assert!(shots > 0, "луч не выстрелил");
+        assert!(g.enemies.len() > 1, "не разрубил");
+        assert!(g.enemies.iter().all(|e| !e.ship.alive()));
+        (0..30).for_each(|_| g.step(Command::default()));
+        assert_eq!(g.kills, 1);
+        // Половины расходятся.
+        let gap = (g.enemies[0].ship.pos - g.enemies[1].ship.pos).len();
+        (0..60).for_each(|_| g.step(Command::default()));
+        let later = (g.enemies[0].ship.pos - g.enemies[1].ship.pos).len();
+        assert!(later > gap + 1.0, "{gap} {later}");
+    }
+
     #[test]
     fn training_does_not_win_or_lose_campaign_progress() {
         let mut g = campaign();
@@ -1673,10 +2041,146 @@ mod tests {
     }
 
     #[test]
+    fn battle_leaves_marks_on_the_ground_until_a_restart() {
+        let mut g = game();
+        let level = |g: &Game, x: f64| g.terrain.height(x) - g.terrain.virgin(x);
+        let shell = |x: f64, y: f64, damage| Shell {
+            pos: v2(x, y),
+            vel: v2(0.0, -150.0),
+            damage,
+            friendly: true,
+            owner: 0,
+            age: 0.0,
+            beam: 0.0,
+        };
+        // Мелкий и крупный снаряд.
+        for (x, damage) in [(500.0, 12.0), (530.0, 260.0)] {
+            let y = g.terrain.height(x) + 5.0;
+            g.shells.push(shell(x, y, damage));
+        }
+        run(&mut g, Command::default(), 0.2);
+        assert!(level(&g, 530.0) < level(&g, 500.0) && level(&g, 500.0) < -0.3);
+        // Взрыв высоко над грунтом его не трогает.
+        g.explode(v2(700.0, g.terrain.height(700.0) + 30.0), Vec2::ZERO, 7.0);
+        assert_eq!(level(&g, 700.0), 0.0);
+
+        // Разбившийся корабль роет воронку и ложится на её дно, а не висит.
+        let x = g.ship.pos.x;
+        g.ship.vel = v2(0.0, -40.0);
+        g.ship.dead = true;
+        run(&mut g, Command::default(), 6.0);
+        assert!(g.ship.crashed);
+        assert!((-20..=20).any(|d| level(&g, x + d as f64) < -2.0));
+        let gap = |c: &Vec2| {
+            let p = g.ship.to_world(*c);
+            p.y - g.terrain.height(p.x)
+        };
+        let low = g
+            .ship
+            .design
+            .contacts
+            .iter()
+            .map(gap)
+            .fold(f64::MAX, f64::min);
+        assert!(low < 0.1, "висит на {low} м");
+        g.press(Key::Restart);
+        assert!((0..1200).all(|x| level(&g, x as f64) == 0.0));
+    }
+
+    #[test]
+    fn sliding_hull_ploughs_a_furrow() {
+        let mut g = game();
+        g.ship.computer = false;
+        let half = g.ship.design.rows as f64 * 2.0;
+        g.ship.pos = v2(560.0, g.terrain.height(560.0) + half + 0.2);
+        g.ship.vel = v2(14.0, -1.0);
+        run(&mut g, Command::default(), 1.0);
+        let marks = (1100..1300).filter(|x| g.terrain.soot(*x as f64 * 0.5) > 0.2);
+        assert!(marks.count() > 8);
+    }
+
+    #[test]
     fn low_flight_raises_dust() {
         let mut g = game();
         g.ship.pos.y = g.terrain.height(600.0) + 20.0;
         run(&mut g, Command::default(), 1.0);
         assert!(g.effects.particles.len() > 5);
+    }
+
+    /// Чертёж первого корабля с добавкой сверху: дороже заводского на `price` с чем-то.
+    fn custom(g: &Game, glyphs: &str) -> Art {
+        let base = &g.cfg.ships[0];
+        let mut art: Art = base.art.iter().map(|l| l.replace('^', "#")).collect();
+        let wide = art[0].chars().count();
+        art.insert(0, format!("{glyphs:^wide$}"));
+        assert_eq!(yard::faults(base, &art, &g.cfg), Vec::<String>::new());
+        art
+    }
+
+    #[test]
+    fn campaign_pays_for_the_plan_and_gets_it_back() {
+        let mut g = battle();
+        let name = g.cfg.ships[0].name.clone();
+        let art = custom(&g, "SSS");
+        let price = yard::surcharge(&g.cfg.ships[0], &art, &g.cfg);
+        assert!(price > 0);
+        g.designs.insert(name.clone(), art.clone());
+        g.begin_campaign();
+        // Денег ещё нет: корабль заводской, но чертёж не потерян.
+        assert!(g.fit.is_empty() && g.invested == 0);
+        (g.trophies, g.checkpoint.2) = (price + 7, price + 7);
+        g.order_refit();
+        assert_eq!((g.trophies, g.invested, &g.fit), (7, price, &art));
+        assert_eq!(g.ship.shield, 3.0 * yard::GENERATOR);
+        // Сохранение помнит чертёж.
+        let save = g.save().unwrap();
+        let mut h = battle();
+        h.resume(&save);
+        assert_eq!((h.trophies, h.invested, &h.fit), (7, price, &art));
+        assert_eq!(h.ship.design.modules.len(), g.ship.design.modules.len());
+        // Улучшения кузни ложатся поверх.
+        h.levels[1] = 1;
+        h.refit();
+        assert!(h.ship.shield_limit() > g.ship.shield_limit());
+        // Посреди боя перестройка возвращает к началу волны и не печатает трофеи.
+        g.end_talk();
+        run(&mut g, Command::default(), 7.0);
+        assert!(g.wave == 1 && g.next_wave.is_none());
+        g.trophies += 500;
+        g.designs.clear();
+        g.order_refit();
+        assert_eq!((g.wave, g.trophies, g.invested), (0, price + 7, 0));
+        assert!(g.fit.is_empty() && g.ship.shield == 0.0);
+        // Другой корабль: вложенное возвращается.
+        g.designs.insert(name, art);
+        g.order_refit();
+        assert_eq!(g.trophies, 7);
+        g.press(Key::NextShip);
+        assert_eq!((g.trophies, g.invested), (price + 7, 0));
+        g.press(Key::PrevShip);
+        assert_eq!((g.trophies, g.invested), (7, price));
+    }
+
+    #[test]
+    fn mixed_guns_fire_from_their_own_stores() {
+        let mut g = battle();
+        let art = custom(&g, "cc##cc");
+        g.designs.insert(g.cfg.ships[0].name.clone(), art);
+        g.order_refit();
+        assert_eq!(g.ship.guns.len(), 6);
+        let full = g.ship.rounds();
+        assert_eq!(full.0, full.1);
+        g.trigger = true;
+        g.aim_at = Some(g.ship.pos + v2(200.0, 30.0));
+        run(&mut g, Command::default(), 4.0);
+        let heavy = g.ship.design.guns.iter().zip(&g.ship.guns);
+        let spent: u32 = heavy
+            .filter(|(s, _)| !s.shared)
+            .map(|(s, gun)| s.gun.ammo - gun.ammo)
+            .sum();
+        assert!((2..=5).contains(&spent), "{spent}");
+        assert!(g.ship.ammo < g.ship.design.cfg.gun.ammo);
+        g.ship.repair();
+        assert_eq!(g.ship.rounds(), full);
     }
 }

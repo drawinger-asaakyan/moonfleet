@@ -1,7 +1,10 @@
 //! Настройки игрока из меню. Лежат отдельно от `config.toml`: тот с пояснениями и его правят руками.
 
 use crate::config::{Config, Pixels, ZOOM_RANGE};
+use crate::livery::Livery;
+use crate::yard::Art;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Делений у громкости.
@@ -16,7 +19,13 @@ pub struct Settings {
     pub zoom: f64,
     pub mono: bool,
     pub fps: bool,
+    /// Раскраска корабля. Таблица, поэтому в файле идёт последней.
+    pub livery: Livery,
+    /// Свои чертежи по имени корабля.
+    pub designs: Designs,
 }
+
+pub type Designs = BTreeMap<String, Art>;
 
 impl Settings {
     /// Пока игрок ничего не менял, всё берётся из `config.toml`.
@@ -29,6 +38,8 @@ impl Settings {
             zoom: cfg.view.zoom,
             mono: false,
             fps: false,
+            livery: Livery::default(),
+            designs: Designs::new(),
         }
     }
 
@@ -44,6 +55,7 @@ impl Settings {
         let mut found = read().unwrap_or(base);
         found.music = found.music.min(LOUDEST);
         found.effects = found.effects.min(LOUDEST);
+        found.livery = found.livery.checked();
         if !(ZOOM_RANGE.0..=ZOOM_RANGE.1).contains(&found.zoom) {
             found.zoom = cfg.view.zoom;
         }
@@ -87,14 +99,21 @@ mod tests {
             pixels: Pixels::Half,
             zoom: 2.0,
             mono: true,
+            livery: Livery::random(5),
+            designs: [(cfg.ships[0].name.clone(), vec!["@O".into(), " V".into()])].into(),
             ..Settings::new(&cfg)
         };
         crate::save::store(&file, &mine).unwrap();
         assert_eq!(Settings::load(&file, &cfg), mine);
         // Файл от прежней версии: чего нет, берётся из config.toml.
-        std::fs::write(&file, "music = 99\nzoom = 77.0\nold = 1\n").unwrap();
+        std::fs::write(
+            &file,
+            "music = 99\nzoom = 77.0\nold = 1\n[livery]\nhull = 2\nflame = 99\n",
+        )
+        .unwrap();
         let loaded = Settings::load(&file, &cfg);
         assert_eq!((loaded.music, loaded.zoom), (LOUDEST, cfg.view.zoom));
+        assert_eq!((loaded.livery.hull, loaded.livery.flame), (2, 0));
         std::fs::write(&file, "мусор").unwrap();
         assert_eq!(Settings::load(&file, &cfg), Settings::new(&cfg));
         std::fs::remove_dir_all(&dir).unwrap();

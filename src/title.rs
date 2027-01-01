@@ -5,7 +5,7 @@ use crate::config::Pixels;
 use crate::effects::hash;
 use crate::game::Game;
 use crate::menu::{Menu, Page};
-use crate::render::MIN_SIZE;
+use crate::render::{Fitting, MIN_SIZE};
 use crate::scenes::{green, resample, Area, Face};
 use crate::screen::{Buffer, Cell, Rgb};
 use crate::ui::{self, DIM, HIGH, MID};
@@ -85,6 +85,7 @@ pub struct Title {
     skyline: usize,
     cells: Vec<Cell>,
     alive: Vec<usize>,
+    fitting: Fitting,
 }
 
 /// Клеток на точку названия по ширине.
@@ -254,7 +255,19 @@ impl Title {
                 None => b.text(x + 2, row, &text, MID),
             }
         }
+        if let Some(show) = at.show {
+            let (x, y) = (show.x as i64, show.y as i64);
+            ui::frame(b, (x, y, show.w as i64, show.h as i64), game.mono);
+            let inside = Area {
+                x: show.x + 1,
+                y: show.y + 1,
+                w: show.w - 2,
+                h: show.h - 2,
+            };
+            self.fitting.draw(game, menu.ship, inside, b);
+        }
         let help = match menu.page() {
+            Page::Hangar => "Стрелки или W/S выбор │ A/D изменить │ Esc назад",
             Page::Settings => "Стрелки или W/S выбор │ A/D изменить │ Esc назад",
             Page::Address => "Наберите адрес │ Ctrl+V или правая кнопка: вставить │ Esc назад",
             Page::Internet { .. } => {
@@ -282,6 +295,8 @@ struct Place {
     area: Area,
     /// Клеток от строки до строки.
     gap: usize,
+    /// Окно примерки рядом с меню.
+    show: Option<Area>,
 }
 
 fn place(menu: &Menu, (w, h): (usize, usize), playing: bool) -> Place {
@@ -294,13 +309,24 @@ fn place(menu: &Menu, (w, h): (usize, usize), playing: bool) -> Place {
     let tall = (n - 1) * gap + 5;
     // В тесном окне рамка заходит на название.
     let y = top + room.saturating_sub(tall) / 2;
+    let hangar = menu.page() == Page::Hangar;
+    // Примерка занимает место справа, поэтому меню сдвигается влево.
+    let wide = if hangar { w - 6 } else { sheet.wide };
+    let wide = wide.min(sheet.wide + 81);
     let area = Area {
-        x: if playing { (w - sheet.wide) / 2 } else { 3 },
+        x: if playing { (w - wide) / 2 } else { 3 },
         y: y.min((h - 1).saturating_sub(tall)),
         w: sheet.wide,
         h: tall,
     };
-    Place { area, gap }
+    let show = hangar.then(|| Area {
+        x: area.x + area.w + 1,
+        w: wide - area.w - 1,
+        // Выше меню: корабль помещается точка в точку.
+        y: top.max(1),
+        h: h - 1 - top.max(1),
+    });
+    Place { area, gap, show }
 }
 
 /// Какая строка под мышью.

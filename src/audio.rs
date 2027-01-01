@@ -2,6 +2,8 @@
 
 use crate::music::{lock, Ring};
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub const RATE: u32 = 44_100;
 const MAX_VOICES: usize = 28;
@@ -29,6 +31,12 @@ pub enum Sound {
     Voice(f32),
     /// Покупка в кузне.
     Anvil,
+    /// Лазер копит заряд, столько секунд.
+    Charge(f32),
+    /// Выстрел лазера.
+    Beam,
+    /// Варп-прыжок.
+    Warp,
 }
 
 impl Sound {
@@ -46,6 +54,9 @@ impl Sound {
             Sound::Click => 0.03,
             Sound::Voice(_) => 0.05,
             Sound::Anvil => 0.7,
+            Sound::Charge(time) => time.clamp(0.1, 3.0),
+            Sound::Beam => 0.9,
+            Sound::Warp => 0.8,
         }
     }
 }
@@ -246,19 +257,88 @@ impl Voice {
                 let steel = ring(1180.0) + ring(1874.0) * 0.6 + ring(2960.0) * 0.35;
                 steel * fade(7.0) * 0.16 + white * fade(90.0) * 0.4
             }
+            Sound::Charge(_) => {
+                // Вой растёт до самого выстрела.
+                let rise = t / len;
+                let whine = self.tone(180.0 + 1100.0 * rise * rise, dt);
+                whine * (0.03 + 0.11 * rise) + white * rise * 0.03
+            }
+            Sound::Beam => {
+                let scream = self.tone(1500.0 * fade(5.0) + 70.0, dt).signum() * fade(6.0);
+                let crack = self.muffled(white, 0.1 + 0.6 * fade(12.0)) * fade(5.0);
+                let thump = (t * 52.0 * TAU).sin() * fade(7.0);
+                scream * 0.16 + crack * 0.8 + thump * 0.5
+            }
+            Sound::Warp => {
+                // Сначала втягивает, потом хлопок.
+                let suck = (t / 0.22).min(1.0);
+                let tone = self.tone(if t < 0.22 { 120.0 + 900.0 * suck } else { 90.0 }, dt);
+                let pop = (-(t - 0.22).max(0.0) * 9.0).exp() * suck;
+                tone * 0.25 * pop + self.muffled(white, 0.08 + 0.25 * suck) * pop * 0.7
+            }
         };
         out * end
     }
 }
 
-pub use output::Audio;
+/// Отсчётов в куске на 20 мс, оба канала.
+const SAMPLES: usize = RATE as usize / 50 * 2;
+
+/// Звуковая карта и поток, который подливает в неё звук.
+pub struct Audio {
+    mixer: Arc<Mutex<Mixer>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Audio {
+    /// None: звуковой карты нет или она занята, игра идёт без звука.
+    pub fn open(volume: f32) -> Option<Audio> {
+        let device = output::open()?;
+        let mixer = Arc::new(Mutex::new(Mixer::new(volume)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, flag) = (mixer.clone(), stop.clone());
+        let thread = std::thread::spawn(move || output::pump(device, &shared, &flag));
+        Some(Audio {
+            mixer,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn mixer(&self) -> MutexGuard<'_, Mixer> {
+        self.mixer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub fn play(&self, cue: Cue) {
+        self.mixer().play(cue);
+    }
+    pub fn engine(&self, level: f32, boost: bool) {
+        self.mixer().engine(level, boost);
+    }
+    pub fn connect(&self, ring: Ring) {
+        self.mixer().connect(ring);
+    }
+    pub fn volumes(&self, music: f32, effects: f32) {
+        self.mixer().volumes(music, effects);
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// Вывод через winmm: он есть в любой Windows и сам подгоняет формат под звуковую карту.
 #[cfg(windows)]
 mod output {
-    use super::{Cue, Mixer, Ring, RATE};
+    use super::RATE;
+    use super::{Mixer, SAMPLES};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     #[repr(C)]
@@ -305,72 +385,29 @@ mod output {
     const DONE: u32 = 1;
     /// 4 куска по 20 мс: задержка меньше 0.1 с.
     const BUFFERS: usize = 4;
-    const SAMPLES: usize = RATE as usize / 50 * 2;
     const SIZE: u32 = std::mem::size_of::<Header>() as u32;
 
-    pub struct Audio {
-        mixer: Arc<Mutex<Mixer>>,
-        stop: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
+    pub type Device = isize;
 
-    impl Audio {
-        /// None: звуковой карты нет или она занята, игра идёт без звука.
-        pub fn open(volume: f32) -> Option<Audio> {
-            let format = Format {
-                tag: 1,
-                channels: 2,
-                rate: RATE,
-                bytes_per_second: RATE * 4,
-                align: 4,
-                bits: 16,
-                extra: 0,
-            };
-            let mut device = 0isize;
-            // SAFETY: указатели действительны на время вызова, обратного вызова нет.
-            let code = unsafe { waveOutOpen(&mut device, DEFAULT_DEVICE, &format, 0, 0, 0) };
-            if code != 0 {
-                return None;
-            }
-            let mixer = Arc::new(Mutex::new(Mixer::new(volume)));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (shared, flag) = (mixer.clone(), stop.clone());
-            let thread = std::thread::spawn(move || pump(device, &shared, &flag));
-            Some(Audio {
-                mixer,
-                stop,
-                thread: Some(thread),
-            })
-        }
-
-        fn mixer(&self) -> MutexGuard<'_, Mixer> {
-            self.mixer.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-        pub fn play(&self, cue: Cue) {
-            self.mixer().play(cue);
-        }
-        pub fn engine(&self, level: f32, boost: bool) {
-            self.mixer().engine(level, boost);
-        }
-        pub fn connect(&self, ring: Ring) {
-            self.mixer().connect(ring);
-        }
-        pub fn volumes(&self, music: f32, effects: f32) {
-            self.mixer().volumes(music, effects);
-        }
-    }
-
-    impl Drop for Audio {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
+    /// None: звуковой карты нет или она занята.
+    pub fn open() -> Option<Device> {
+        let format = Format {
+            tag: 1,
+            channels: 2,
+            rate: RATE,
+            bytes_per_second: RATE * 4,
+            align: 4,
+            bits: 16,
+            extra: 0,
+        };
+        let mut device = 0isize;
+        // SAFETY: указатели действительны на время вызова, обратного вызова нет.
+        let code = unsafe { waveOutOpen(&mut device, DEFAULT_DEVICE, &format, 0, 0, 0) };
+        (code == 0).then_some(device)
     }
 
     /// Подливает звук в освободившиеся куски, пока не попросят остановиться.
-    fn pump(device: isize, mixer: &Mutex<Mixer>, stop: &AtomicBool) {
+    pub fn pump(device: Device, mixer: &Mutex<Mixer>, stop: &AtomicBool) {
         let mut data = vec![[0i16; SAMPLES]; BUFFERS];
         let mut headers: Vec<Header> = data
             .iter_mut()
@@ -419,23 +456,9 @@ mod output {
     }
 }
 
-/// Вне Windows игра пока беззвучна.
 #[cfg(not(windows))]
-mod output {
-    use super::{Cue, Ring};
-
-    pub struct Audio;
-
-    impl Audio {
-        pub fn open(_volume: f32) -> Option<Audio> {
-            None
-        }
-        pub fn play(&self, _cue: Cue) {}
-        pub fn engine(&self, _level: f32, _boost: bool) {}
-        pub fn connect(&self, _ring: Ring) {}
-        pub fn volumes(&self, _music: f32, _effects: f32) {}
-    }
-}
+#[path = "audio/linux.rs"]
+mod output;
 
 #[cfg(test)]
 mod tests {

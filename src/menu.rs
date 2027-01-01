@@ -1,7 +1,9 @@
 //! Главное меню и пауза: страницы, выбор, ввод. О терминале и сети не знает, просит через `Order`.
 
 use crate::config::{Pixels, ZOOM_STEPS};
+use crate::drill::{Conduct, Drill, MOST_FOES};
 use crate::input::Key;
+use crate::livery::{Livery, PARTS};
 use crate::save::{Slot, SLOTS};
 use crate::settings::{Settings, LOUDEST};
 use crossterm::event::KeyCode;
@@ -28,6 +30,10 @@ pub enum Page {
     },
     Settings,
     Controls,
+    /// Раскраска корабля.
+    Hangar,
+    /// Тренировочный ангар: корабль, орудие, враги.
+    Drill,
 }
 
 /// О чём меню просит игру.
@@ -53,6 +59,12 @@ pub enum Order {
     /// Настройки поменялись.
     Tune,
     NextTrack,
+    /// Верфь: сборка корабля.
+    Yard,
+    /// Мостик: прогулка и разговоры.
+    Bridge,
+    /// Начать тренировку или сменить в ней мишени.
+    Drill(Drill),
     /// Обычная клавиша игры: звук, пиксели, зелёный экран.
     Press(Key),
 }
@@ -97,23 +109,35 @@ pub struct Menu {
     pub note: String,
     /// Что играет; `None`: музыки нет.
     pub track: Option<String>,
+    /// Названия кораблей и какой сейчас на примерке.
+    pub ships: Vec<String>,
+    pub ship: usize,
+    /// Что выбрано в тренировочном ангаре и идёт ли уже тренировка.
+    pub drill: Drill,
+    pub drilling: bool,
+    /// Названия орудий и врагов.
+    pub arms: Vec<String>,
+    pub foes: Vec<String>,
 }
 
 /// Напарник может прислать код вместе с сообщением, а не роман.
 const FIELD_LIMIT: usize = 400;
 
-const CONTROLS: [&str; 14] = [
+const CONTROLS: [&str; 17] = [
     "WASD, стрелки     тяга",
     "Shift, Пробел     форсаж",
     "Мышь              прицел",
     "ЛКМ, E            огонь",
     "ПКМ, Q            ракета",
+    "X                 варп-прыжок к прицелу",
     "F                 дух машины держит корабль ровно",
     "1-4               выключить двигатель",
     "Tab               другой корабль, в разговоре другой облик",
     "R                 начать волну заново",
-    "T                 учения без врагов",
+    "T                 учения, в ангаре выбор мишеней",
     "P                 пауза",
+    "C                 верфь: собрать и раскрасить корабль",
+    "B                 мостик: пройтись и поговорить с экипажем",
     "Колесо, + и -     масштаб",
     "M  V  G  F3       звук, зелёный экран, пиксели, FPS",
     "Esc в бою, F1     меню",
@@ -130,6 +154,12 @@ impl Menu {
             field: String::new(),
             note: String::new(),
             track: None,
+            ships: Vec::new(),
+            ship: 0,
+            drill: Drill::default(),
+            drilling: false,
+            arms: Vec::new(),
+            foes: Vec::new(),
         };
         menu.open(page);
         menu
@@ -175,6 +205,14 @@ impl Menu {
             .max_by_key(|&i| ready(&self.slots[i]))
     }
 
+    /// Сколько волн отбито в последней кампании.
+    pub fn progress(&self) -> usize {
+        match self.latest().map(|i| &self.slots[i]) {
+            Some(Slot::Ready { save, .. }) => save.wave,
+            _ => 0,
+        }
+    }
+
     fn back(&mut self) -> Option<Order> {
         self.note.clear();
         if self.pages.len() > 1 {
@@ -206,6 +244,8 @@ impl Menu {
             Page::Internet { host: false } => ("ПОДКЛЮЧИТЬСЯ ЧЕРЕЗ ИНТЕРНЕТ", 60),
             Page::Settings => ("НАСТРОЙКИ", 56),
             Page::Controls => ("УПРАВЛЕНИЕ", 64),
+            Page::Hangar => ("РАСКРАСКА", 46),
+            Page::Drill => ("ТРЕНИРОВОЧНЫЙ АНГАР", 56),
         };
         let mut lines = self.lines();
         if !self.note.is_empty() {
@@ -248,18 +288,32 @@ impl Menu {
                 add(&mut out, "Новая игра".into(), true);
                 add(&mut out, "Загрузить".into(), any.is_some());
                 add(&mut out, "Играть вдвоём".into(), true);
+                add(&mut out, "Мостик".into(), true);
+                add(&mut out, "Верфь".into(), true);
+                add(&mut out, "Тренировочный ангар".into(), true);
                 add(&mut out, "Настройки".into(), true);
                 add(&mut out, "Выход".into(), true);
             }
             Page::Pause => {
                 add(&mut out, "Продолжить".into(), true);
-                add(&mut out, "Сохранить".into(), self.current.is_some());
+                // В ангаре сохранять нечего, зато можно сменить мишени.
+                if self.drilling {
+                    add(&mut out, "Корабль и мишени".into(), true);
+                } else {
+                    add(&mut out, "Сохранить".into(), self.current.is_some());
+                }
+                add(&mut out, "Мостик".into(), true);
+                add(&mut out, "Верфь".into(), true);
                 add(&mut out, "Настройки".into(), true);
                 add(&mut out, "В главное меню".into(), true);
                 add(&mut out, "Выйти из игры".into(), true);
                 out.push(say(""));
-                out.push(say("Кампания пишется сама."));
-                out.push(say("Прерванная волна начнётся заново."));
+                if self.drilling {
+                    out.push(say("Тренировка на кампанию не влияет."));
+                } else {
+                    out.push(say("Кампания пишется сама."));
+                    out.push(say("Прерванная волна начнётся заново."));
+                }
             }
             Page::Slots(why) => {
                 for i in 0..SLOTS {
@@ -369,6 +423,47 @@ impl Menu {
                 add(&mut out, "Управление".into(), true);
                 add(&mut out, "Назад".into(), true);
             }
+            Page::Hangar => {
+                let ship = self.ships.get(self.ship).map_or("", |s| s);
+                add(&mut out, format!("{:<13}‹ {ship} ›", "Примерка"), true);
+                for part in PARTS {
+                    let value = self.settings.livery.value(part);
+                    add(&mut out, format!("{:<13}‹ {value} ›", part.name()), true);
+                }
+                out.push(say(""));
+                add(&mut out, "Наугад".into(), true);
+                add(&mut out, "Заводской вид".into(), true);
+                add(&mut out, "Назад".into(), true);
+                out.push(say(""));
+                out.push(say("Раскраска одна на все корабли."));
+                out.push(say("Вдвоём напарник её видит."));
+            }
+            Page::Drill => {
+                let d = &self.drill;
+                let name = |list: &[String], i: usize| list.get(i).cloned().unwrap_or_default();
+                let arms = d.weapon.map(|w| name(&self.arms, w));
+                let safe = if d.safe { "да" } else { "нет" };
+                for (label, value) in [
+                    ("Корабль", name(&self.ships, d.ship)),
+                    ("Орудия", arms.unwrap_or("свои, с верфи".into())),
+                    ("Враг", name(&self.foes, d.foe)),
+                    ("Сколько", d.count.to_string()),
+                    ("Враги", d.conduct.name().into()),
+                    ("Неуязвимость", safe.into()),
+                ] {
+                    add(&mut out, format!("{label:<15}‹ {value} ›"), true);
+                }
+                out.push(say(""));
+                let go = if self.drilling {
+                    "Применить"
+                } else {
+                    "Начать"
+                };
+                add(&mut out, go.into(), true);
+                add(&mut out, "Назад".into(), true);
+                out.push(say(""));
+                out.push(say("Снаряды не кончаются. Кампания не тронута."));
+            }
             Page::Controls => {
                 out.extend(CONTROLS.iter().map(|l| say(l)));
                 add(&mut out, "Назад".into(), true);
@@ -449,6 +544,22 @@ impl Menu {
 
     /// Меняет настройку под курсором.
     pub fn turn(&mut self, up: bool) -> Option<Order> {
+        if self.page() == Page::Hangar {
+            let n = self.ships.len().max(1);
+            match self.row() {
+                0 => self.ship = (self.ship + if up { 1 } else { n - 1 }) % n,
+                row => {
+                    let part = *PARTS.get(row - 1)?;
+                    self.settings.livery.turn(part, up);
+                    return Some(Order::Tune);
+                }
+            }
+            return None;
+        }
+        if self.page() == Page::Drill {
+            self.choose(up);
+            return None;
+        }
         if self.page() != Page::Settings {
             return None;
         }
@@ -478,6 +589,28 @@ impl Menu {
         Some(Order::Tune)
     }
 
+    /// Выбор в тренировочном ангаре.
+    fn choose(&mut self, up: bool) {
+        let turn = |v: usize, n: usize| (v + if up { 1 } else { n.max(1) - 1 }) % n.max(1);
+        let (row, d) = (self.row(), &mut self.drill);
+        match row {
+            0 => d.ship = turn(d.ship, self.ships.len()),
+            1 => {
+                // Ноль: свои орудия.
+                let next = turn(d.weapon.map_or(0, |w| w + 1), self.arms.len() + 1);
+                d.weapon = next.checked_sub(1);
+            }
+            2 => d.foe = turn(d.foe, self.foes.len()),
+            3 => d.count = turn(d.count - 1, MOST_FOES) + 1,
+            4 => {
+                let at = Conduct::ALL.iter().position(|c| *c == d.conduct);
+                d.conduct = Conduct::ALL[turn(at.unwrap_or(0), Conduct::ALL.len())];
+            }
+            5 => d.safe = !d.safe,
+            _ => {}
+        }
+    }
+
     /// Enter или щелчок по выбранной строке.
     pub fn go(&mut self) -> Option<Order> {
         let row = self.row();
@@ -499,9 +632,15 @@ impl Menu {
             }
             (Page::Main, 2) => self.open(Page::Slots(Why::Load)),
             (Page::Main, 3) => self.open(Page::Coop),
-            (Page::Main, 4) | (Page::Pause, 2) => self.open(Page::Settings),
-            (Page::Main, _) | (Page::Pause, 4) => return Some(Order::Exit),
+            (Page::Main, 4) | (Page::Pause, 2) => return Some(Order::Bridge),
+            (Page::Main, 5) | (Page::Pause, 3) => return Some(Order::Yard),
+            (Page::Main, 6) => self.open(Page::Drill),
+            (Page::Main, 7) | (Page::Pause, 4) => self.open(Page::Settings),
+            (Page::Main, _) | (Page::Pause, 6) => return Some(Order::Exit),
             (Page::Pause, 0) => return Some(Order::Resume),
+            (Page::Pause, 1) if self.drilling => self.open(Page::Drill),
+            (Page::Drill, 0..=5) => return self.turn(true),
+            (Page::Drill, 6) => return Some(Order::Drill(self.drill)),
             (Page::Pause, 1) => self.open(Page::Slots(Why::Store)),
             (Page::Pause, _) => return Some(Order::Title),
             (Page::Slots(why), slot) if slot < SLOTS => {
@@ -530,6 +669,15 @@ impl Menu {
             (Page::Internet { .. }, 0) => return Some(Order::CopyCode),
             (Page::Internet { .. }, 1 | 3) => return Some(Order::Meet(self.field.clone())),
             (Page::Internet { .. }, 2) => return Some(Order::Paste),
+            (Page::Hangar, 0..=5) => return self.turn(true),
+            (Page::Hangar, 6) => {
+                self.settings.livery = Livery::random(crate::net::random());
+                return Some(Order::Tune);
+            }
+            (Page::Hangar, 7) => {
+                self.settings.livery = Livery::default();
+                return Some(Order::Tune);
+            }
             (Page::Settings, 7) => self.open(Page::Controls),
             (Page::Settings, 0..=6) => {
                 // Щелчком громкость идёт по кругу, иначе мышью её не убавить.
@@ -692,6 +840,53 @@ mod tests {
     }
 
     #[test]
+    fn paint_changes_and_returns_to_the_yard() {
+        let mut m = menu(Page::Hangar, [Slot::Empty, Slot::Empty, Slot::Empty]);
+        m.ships = vec!["а".into(), "б".into()];
+        assert_eq!((m.turn(false), m.ship), (None, 1));
+        assert_eq!((m.turn(true), m.ship), (None, 0));
+        for (row, part) in (1..).zip(PARTS) {
+            m.hover(Some(row));
+            let before = m.settings.livery;
+            assert_eq!(m.turn(true), Some(Order::Tune));
+            assert_ne!(m.settings.livery.value(part), before.value(part));
+        }
+        m.hover(Some(7));
+        assert_eq!(enter(&mut m), Some(Order::Tune));
+        assert_eq!(m.settings.livery, Livery::default());
+        let mut m = menu(Page::Pause, [Slot::Empty, Slot::Empty, Slot::Empty]);
+        m.hover(Some(2));
+        assert_eq!(enter(&mut m), Some(Order::Bridge));
+        m.hover(Some(3));
+        assert_eq!(enter(&mut m), Some(Order::Yard));
+        m.open(Page::Hangar);
+        assert_eq!((esc(&mut m), m.page()), (None, Page::Pause));
+    }
+
+    #[test]
+    fn training_hall_is_set_up_and_changed_on_the_go() {
+        let mut m = menu(Page::Main, std::array::from_fn(|_| Slot::Empty));
+        (m.arms, m.foes) = (vec!["А".into(), "Б".into()], vec!["В".into(), "Г".into()]);
+        m.ships = vec!["Д".into(), "Е".into()];
+        m.select(6);
+        assert_eq!((enter(&mut m), m.page()), (None, Page::Drill));
+        let before = m.drill;
+        for row in 0..6 {
+            m.select(row);
+            assert_eq!(m.turn(true), None);
+            assert_ne!(m.drill, before, "{row}");
+            assert_eq!(m.turn(false), None);
+            assert_eq!(m.drill, before, "{row}");
+        }
+        m.select(6);
+        assert_eq!(enter(&mut m), Some(Order::Drill(before)));
+        let mut m = menu(Page::Pause, std::array::from_fn(|_| Slot::Empty));
+        m.drilling = true;
+        m.select(1);
+        assert_eq!((enter(&mut m), m.page()), (None, Page::Drill));
+    }
+
+    #[test]
     fn every_page_fits_its_frame() {
         let long = Slot::Ready {
             save: Save::new(
@@ -713,6 +908,7 @@ mod tests {
             Page::Internet { host: true },
             Page::Settings,
             Page::Controls,
+            Page::Hangar,
         ] {
             let mut m = menu(page, [long.clone(), long.clone(), long.clone()]);
             m.current = Some(0);
@@ -722,6 +918,8 @@ mod tests {
             };
             m.note = "Порт занят, игра уже создана в другом окне".into();
             m.field = "x".repeat(200);
+            m.ships = vec!["Ракетоносец «Зарница»".into()];
+            m.settings.livery.stripe = 2;
             m.track = Some("Очень длинное название дорожки из файла".into());
             let sheet = m.sheet();
             for line in &sheet.lines {

@@ -140,7 +140,7 @@ if not HOST and not MENU: tap('p')
 say('пауза снята', gone('МОЛИТВЕННАЯ',8)); say('волна 2', wait('ВОЛНА 2',12)); time.sleep(1.5); shot('wave2')
 if HOST and MENU:
     tap('\x1b'); wait('В главное меню',3); time.sleep(.2)
-    for _ in range(2): tap('s'); time.sleep(.1)
+    for _ in range(4): tap('s'); time.sleep(.1)
     tap('\r'); say('ушёл в главное меню', wait('ГЛАВНОЕ МЕНЮ',3)); time.sleep(3); say('выход',ctrl_c())
 elif HOST: say('выход',ctrl_c())
 else:

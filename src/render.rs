@@ -1,14 +1,18 @@
 use crate::canvas::{density, glow, mix, scale, Canvas};
-use crate::combat::lead;
+use crate::combat::{beam_end, lead};
 use crate::effects::{hash, Kind};
 use crate::game::{Game, Stage};
+use crate::hall;
+use crate::livery::Livery;
 use crate::physics::Ship;
 use crate::scenes::{self, Area, Props};
 use crate::screen::{Buffer, Rgb};
+use crate::ship::Design;
 use crate::sprite::Sprite;
 use crate::terrain::PADS;
 use crate::ui;
 use crate::vec2::{v2, Vec2};
+use crate::yard::{self, Art};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -95,7 +99,7 @@ impl Pose {
 #[derive(Default)]
 pub struct Renderer {
     canvas: Canvas,
-    sprites: HashMap<String, Rc<Sprite>>,
+    sprites: HashMap<(u64, Livery), Rc<Sprite>>,
     boot_total: f64,
     soil: Soil,
     planet: Decal,
@@ -136,7 +140,7 @@ impl Renderer {
                 return scenes::talk(game, talk, &mut self.props, &mut self.canvas, b);
             }
             Stage::Forge(row) => {
-                let sprite = self.sprite(&game.ship, false);
+                let sprite = self.sprite(&game.ship, false, game.livery);
                 let show = |c: &mut Canvas, at, floor| exhibit(game, &sprite, c, at, floor);
                 scenes::forge(game, *row, &mut self.props, &mut self.canvas, b, show);
                 return;
@@ -149,43 +153,45 @@ impl Renderer {
         ui::draw(game, b);
     }
 
-    /// Рисунок корабля, один раз на каждое имя.
-    fn sprite(&mut self, s: &Ship, enemy: bool) -> Rc<Sprite> {
-        let name = &s.design.cfg.name;
-        if !self.sprites.contains_key(name) {
-            let sprite = Rc::new(Sprite::new(&s.design, enemy));
-            self.sprites.insert(name.clone(), sprite);
+    /// Рисунок корабля, один раз на каждый чертёж и раскраску.
+    fn sprite(&mut self, s: &Ship, enemy: bool, livery: Livery) -> Rc<Sprite> {
+        // Перебор раскрасок и чертежей не должен копиться без конца.
+        if self.sprites.len() > 64 {
+            self.sprites.clear();
         }
-        self.sprites[name].clone()
+        let key = (s.design.stamp, livery);
+        let sprite = (self.sprites)
+            .entry(key)
+            .or_insert_with(|| Rc::new(Sprite::new(&s.design, enemy, livery)));
+        sprite.clone()
     }
 
     /// Только картинка, без текста.
     pub fn paint(&mut self, game: &Game, cells: (usize, usize)) -> &Canvas {
         // Сначала враги, корабль игрока поверх.
-        let ships: Vec<(&Ship, bool)> = (game.enemies.iter().map(|e| (&e.ship, true)))
-            .chain(game.mate_ship().map(|s| (s, false)))
-            .chain([(&game.ship, false)])
+        let ships: Vec<_> = painted(game)
+            .map(|(s, enemy, livery)| (s, enemy, livery, self.sprite(s, enemy, livery)))
             .collect();
-        for (s, enemy) in &ships {
-            self.sprite(s, *enemy);
-        }
         let (kw, kh) = density(game.pixels);
         let c = &mut self.canvas;
         c.reset(cells.0 * kw, cells.1 * kh, SKY);
         let view = View::new(game);
         let tops = dig(game, &view, &mut self.soil, (c.w, c.h));
-        sky(&view, c);
-        stars(game, &view, c);
-        planet(&view, &mut self.planet, c);
-        mountains(&view, &mut self.ridges, &tops, c);
-        ground(game, &view, &self.soil, &tops, c);
-        border(game, &view, c);
-        for (s, enemy) in &ships {
+        if let Some(size) = game.terrain.hall {
+            hall::draw(size, view.px, |x, y| view.world(x, y), c);
+        } else {
+            sky(&view, c);
+            stars(game, &view, c);
+            planet(&view, &mut self.planet, c);
+            mountains(&view, &mut self.ridges, &tops, c);
+            ground(game, &view, &self.soil, &tops, c);
+            border(game, &view, c);
+        }
+        for (s, enemy, livery, sprite) in &ships {
             let pose = Pose::new(s, &view);
-            flames(game, s, &pose, &view, &tops, c);
+            flames(game.time, s, *livery, &pose, &view, &tops, c);
             nozzles(s, &pose, &view, c);
             barrels(s, &pose, &view, c);
-            let sprite = &self.sprites[&s.design.cfg.name];
             ship(s, game.time, sprite, &pose, &view, c);
             bubble(s, &pose, &view, c);
             if *enemy && s.alive() {
@@ -193,6 +199,9 @@ impl Renderer {
             }
         }
         beams(game, &view, c);
+        charges(game, &view, c);
+        lances(game, &view, c);
+        rifts(game, &view, c);
         missiles(game, &view, c);
         shells(game, &view, c);
         particles(game, &view, c);
@@ -202,6 +211,15 @@ impl Renderer {
         c.quantize(game.mono);
         c
     }
+}
+
+/// Все корабли с их раскраской: враги, напарник и свой поверх всех.
+fn painted(game: &Game) -> impl Iterator<Item = (&Ship, bool, Livery)> {
+    let mate = game.mate.as_ref().map_or(Livery::default(), |m| m.livery);
+    (game.enemies.iter())
+        .map(|e| (&e.ship, true, Livery::default()))
+        .chain(game.mate_ship().map(move |s| (s, false, mate)))
+        .chain([(&game.ship, false, game.livery)])
 }
 
 fn unit(key: u64) -> f64 {
@@ -524,12 +542,10 @@ fn noise(x: f64, y: f64, salt: u64) -> f64 {
 }
 
 /// Свет струи на грунте: место и сила.
-fn jet_light(game: &Game) -> Vec<(f64, f64, bool)> {
-    (game.enemies.iter().map(|e| &e.ship))
-        .chain(game.mate_ship())
-        .chain([&game.ship])
-        .flat_map(|s| (0..s.design.main_engines).map(move |i| (s, i)))
-        .filter_map(|(s, i)| {
+fn jet_light(game: &Game) -> Vec<(f64, f64, Rgb)> {
+    painted(game)
+        .flat_map(|(s, _, livery)| (0..s.design.main_engines).map(move |i| (s, livery, i)))
+        .filter_map(|(s, livery, i)| {
             let level = s.engines[i].level;
             let nozzle = s.to_world(s.design.engines[i].pos);
             let force = s.engine_force(i);
@@ -539,22 +555,27 @@ fn jet_light(game: &Game) -> Vec<(f64, f64, bool)> {
             }
             let range = (nozzle.y - game.terrain.height(nozzle.x)) * len / force.y;
             let power = level * (1.0 - range / 50.0);
-            (power > 0.0).then_some((nozzle.x - force.x / len * range, power, level > 1.0))
+            let tint = livery.flame(level > 1.0).light;
+            (power > 0.0).then_some((nozzle.x - force.x / len * range, power, tint))
         })
         .collect()
 }
 
-/// Столбец грунта: готовые цвета сверху вниз. Считается один раз.
+/// Столбец грунта: готовые цвета сверху вниз. Считается один раз, пока рядом не рванёт.
 struct Column {
     /// Номер верхнего пикселя от нулевой высоты вверх.
     top: i64,
     wx: f64,
     h: f64,
+    /// Высота до боя: слои в стенках воронки остаются на своих местах.
+    virgin: f64,
+    soot: f64,
+    version: u32,
     sun: f64,
     colors: Vec<Rgb>,
 }
 
-/// Рисунок грунта не меняется, поэтому хранится между кадрами.
+/// Рисунок грунта меняется редко, поэтому хранится между кадрами.
 #[derive(Default)]
 struct Soil {
     px: (f64, f64),
@@ -569,6 +590,9 @@ impl Soil {
             top: (h / view.px.y).ceil() as i64,
             wx,
             h,
+            virgin: game.terrain.virgin(wx),
+            soot: game.terrain.soot(wx),
+            version: game.terrain.version_at(wx),
             sun: (1.0 + game.terrain.slope(wx) * 0.45).clamp(0.55, 1.4),
             colors: Vec::new(),
         }
@@ -583,6 +607,9 @@ impl Column {
     fn dig(&mut self, count: usize, px: f64) {
         for i in self.colors.len()..count {
             let (wx, deep) = (self.wx, self.deep(i, px));
+            let surface = deep;
+            // Выброшенный наверх грунт светлый, как верхний слой.
+            let deep = (deep + self.virgin - self.h).max(0.0);
             // Слои грунта повторяют рельеф и слегка волнистые.
             let blob = noise(wx / 5.0, deep / 3.0, 3) * 0.6 + noise(wx / 1.7, deep / 1.3, 4) * 0.4;
             let fade = (-deep / 13.0).exp();
@@ -593,8 +620,14 @@ impl Column {
             }
             if i == 0 {
                 color = scale((214, 208, 196), self.sun);
-            } else if deep < 1.6 {
+            } else if surface < 1.6 {
                 color = scale(color, self.sun);
+            }
+            // Копоть: сверху сплошная, вглубь рассыпается точками.
+            let burn = self.soot * (1.25 - surface / 2.6);
+            let x = (wx / px).floor() as i64;
+            if burn > 0.3 + 0.4 * dither(x, self.top - i as i64) {
+                color = scale(color, 0.36);
             }
             self.colors.push(color);
         }
@@ -621,6 +654,9 @@ fn dig(game: &Game, view: &View, soil: &mut Soil, (w, h): (usize, usize)) -> Vec
             let column = (soil.columns)
                 .entry(left + x)
                 .or_insert_with(|| Soil::new_column(game, view, x));
+            if column.version != game.terrain.version_at(column.wx) {
+                *column = Soil::new_column(game, view, x);
+            }
             let pixel = top - column.top;
             column.dig((h as i64 - pixel).max(0) as usize, view.px.y);
             Top { h: column.h, pixel }
@@ -641,12 +677,11 @@ fn ground(game: &Game, view: &View, soil: &Soil, tops: &[Top], c: &mut Canvas) {
         for (i, &color) in column.colors.iter().enumerate().take(count).skip(skip) {
             c.set(x, from + i as i64, color);
         }
-        for &(at, power, hot) in &lights {
+        for &(at, power, tint) in &lights {
             let side = (column.wx - at).powi(2) / 160.0;
             if side >= 5.0 {
                 continue;
             }
-            let tint = if hot { (90, 140, 255) } else { (255, 150, 60) };
             for i in skip..count {
                 let deep = column.deep(i, view.px.y);
                 let far = side + deep * deep / 14.0;
@@ -803,18 +838,26 @@ fn nozzles(s: &Ship, pose: &Pose, view: &View, c: &mut Canvas) {
     }
 }
 
-fn flames(game: &Game, s: &Ship, pose: &Pose, view: &View, tops: &[Top], c: &mut Canvas) {
+fn flames(
+    time: f64,
+    s: &Ship,
+    livery: Livery,
+    pose: &Pose,
+    view: &View,
+    tops: &[Top],
+    c: &mut Canvas,
+) {
     if s.crashed {
         return;
     }
-    let frame = (game.time * 30.0) as i64;
+    let frame = (time * 30.0) as i64;
     for i in 0..s.engines.len() {
         let level = s.engines[i].level;
         if level < 0.03 {
             continue;
         }
         let main = i < s.design.main_engines;
-        let hot = main && s.boosting && level > 1.0;
+        let fire = livery.flame(main && s.boosting && level > 1.0);
         let n = bell(s, pose, i);
         let flicker = 0.9 + 0.1 * unit(key(frame, i as i64, 9));
         let reach = flicker
@@ -857,20 +900,8 @@ fn flames(game: &Game, s: &Ship, pose: &Pose, view: &View, tops: &[Top], c: &mut
                     (170, 195, 230),
                     (235, 245, 255),
                 ]
-            } else if hot {
-                [
-                    (44, 28, 120),
-                    (60, 100, 240),
-                    (120, 200, 255),
-                    (240, 250, 255),
-                ]
             } else {
-                [
-                    (110, 24, 14),
-                    (226, 84, 24),
-                    (255, 178, 62),
-                    (255, 248, 205),
-                ]
+                fire.ramp
             };
             if heat < 0.14 {
                 continue;
@@ -898,6 +929,12 @@ fn particles(game: &Game, view: &View, c: &mut Canvas) {
             Kind::Smoke => {
                 let color = if k > 0.6 { (92, 88, 92) } else { (56, 54, 62) };
                 puff(c, p.pos, 0.8 + (1.0 - k) * 2.2, 0.3 + k, color);
+            }
+            Kind::Ether => {
+                let (x, y) = view.pixel(p.pos);
+                let (tx, ty) = view.pixel(p.pos - p.vel * 0.03);
+                c.set(tx, ty, if k > 0.5 { PLASMA[1] } else { PLASMA[2] });
+                c.set(x, y, if k > 0.5 { PLASMA[0] } else { PLASMA[1] });
             }
             Kind::Flash => puff(c, p.pos, 1.6, 4.0, (255, 248, 205)),
             Kind::Fire => {
@@ -1025,6 +1062,182 @@ fn exhibit(game: &Game, sprite: &Sprite, c: &mut Canvas, at: Area, floor: usize)
     }
 }
 
+/// Корабль на примерке раскраски: свой холст, работающие двигатели.
+#[derive(Default)]
+pub struct Fitting {
+    key: Option<(String, Option<Art>, Livery)>,
+    model: Option<(Ship, Sprite)>,
+    canvas: Canvas,
+}
+
+impl Fitting {
+    pub fn draw(&mut self, game: &Game, plan: usize, at: Area, b: &mut Buffer) {
+        let Some(plan) = game.cfg.ships.get(plan) else {
+            return;
+        };
+        let art = game.designs.get(&plan.name);
+        let key = Some((plan.name.clone(), art.cloned(), game.livery));
+        if self.key != key {
+            let plan = yard::build(plan, art.unwrap_or(&Art::new()), &game.cfg);
+            let design = Design::new(&plan, &game.cfg);
+            let sprite = Sprite::new(&design, false, game.livery);
+            self.model = Some((Ship::new(design, Vec2::ZERO, &game.cfg), sprite));
+            self.key = key;
+        }
+        let Some((s, sprite)) = &mut self.model else {
+            return;
+        };
+        // Обычный ход, потом форсаж: видно оба пламени.
+        s.boosting = game.time.rem_euclid(5.0) > 3.5;
+        let level = if s.boosting { 1.3 } else { 0.55 };
+        let main = s.design.main_engines;
+        for (i, e) in s.engines.iter_mut().enumerate() {
+            (e.level, e.angle) = (if i < main { level } else { 0.0 }, 0.0);
+        }
+        let (kw, kh) = density(game.pixels);
+        let c = &mut self.canvas;
+        c.reset(at.w * kw, at.h * kh, SKY);
+        // Сверху поле под антенны, снизу под пламя.
+        let size = v2(s.design.cols as f64 * 2.0, s.design.rows as f64 * 4.0);
+        let (above, below) = (4.0, 12.0);
+        let fits = |z: &&f64| {
+            size.x + 4.0 <= at.w as f64 * **z && size.y + above + below <= at.h as f64 * **z * 2.0
+        };
+        let zoom = *[0.5, 1.0, 2.0].iter().find(fits).unwrap_or(&2.0);
+        let px = v2(zoom / kw as f64, zoom * 2.0 / kh as f64);
+        let spare = at.h as f64 * zoom * 2.0 - size.y - above - below;
+        let snap = |v: f64, step: f64| (v / step).round() * step;
+        let view = View {
+            left: snap(-(at.w as f64) * zoom / 2.0, px.x),
+            top: snap(size.y / 2.0 + above + spare.max(0.0) / 2.0, px.y),
+            px,
+            center: Vec2::ZERO,
+        };
+        let pose = Pose {
+            middle: Vec2::ZERO,
+            angle: 0.0,
+        };
+        let far = || Top {
+            h: f64::MIN,
+            pixel: i64::MAX,
+        };
+        let tops: Vec<Top> = (0..c.w).map(|_| far()).collect();
+        stars(game, &view, c);
+        flames(game.time, s, game.livery, &pose, &view, &tops, c);
+        nozzles(s, &pose, &view, c);
+        barrels(s, &pose, &view, c);
+        ship(s, game.time, sprite, &pose, &view, c);
+        c.quantize(game.mono);
+        let mut cells = Buffer::new(at.w, at.h);
+        c.compose(game.pixels, &mut cells);
+        for y in 0..at.h {
+            for x in 0..at.w {
+                b.put(at.x + x, at.y + y, cells.get(x, y));
+            }
+        }
+    }
+}
+
+/// Стапель верфи: клетки, корабль по чертежу, даже недоделанный, и пометки.
+#[derive(Default)]
+pub struct Slip {
+    key: Option<(u64, Livery)>,
+    model: Option<(Ship, Sprite)>,
+    canvas: Canvas,
+}
+
+impl Slip {
+    /// `ghost`: клетки под курсором, `marks`: центр масс и середина тяги, в клетках стапеля.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        game: &Game,
+        design: Design,
+        at: Area,
+        (cols, rows): (usize, usize),
+        ghost: &[(usize, usize)],
+        marks: [Option<(f64, f64)>; 2],
+        b: &mut Buffer,
+    ) {
+        let key = Some((design.stamp, game.livery));
+        if self.key != key {
+            let sprite = Sprite::new(&design, false, game.livery);
+            let bare = design.modules.is_empty();
+            self.model = (!bare).then(|| (Ship::new(design, Vec2::ZERO, &game.cfg), sprite));
+            self.key = key;
+        }
+        let (kw, kh) = density(game.pixels);
+        let c = &mut self.canvas;
+        c.reset(at.w * kw, at.h * kh, SKY);
+        // Пикселей в клетке стапеля.
+        let (cw, ch) = ((c.w / cols) as i64, (c.h / rows) as i64);
+        for y in 0..c.h as i64 {
+            for x in 0..c.w as i64 {
+                let (col, row) = (x / cw, y / ch);
+                let axis = (2 * col + 1 - cols as i64).abs() <= 1;
+                c.set(
+                    x,
+                    y,
+                    match ((col + row) % 2 == 0, axis) {
+                        (true, true) => (20, 52, 40),
+                        (false, true) => (15, 42, 32),
+                        (true, false) => (12, 30, 26),
+                        (false, false) => (7, 20, 18),
+                    },
+                );
+            }
+        }
+        let size = v2(cols as f64 * 2.0, rows as f64 * 4.0);
+        let view = View {
+            left: -size.x / 2.0,
+            top: size.y / 2.0,
+            px: v2(2.0 / cw as f64, 4.0 / ch as f64),
+            center: Vec2::ZERO,
+        };
+        let pose = Pose {
+            middle: Vec2::ZERO,
+            angle: 0.0,
+        };
+        if let Some((s, sprite)) = &mut self.model {
+            nozzles(s, &pose, &view, c);
+            barrels(s, &pose, &view, c);
+            ship(s, game.time, sprite, &pose, &view, c);
+        }
+        let bright = game.time.rem_euclid(0.8) < 0.5;
+        for &(col, row) in ghost {
+            let (x0, y0) = (col as i64 * cw, row as i64 * ch);
+            for y in y0..y0 + ch {
+                for x in x0..x0 + cw {
+                    let edge = x == x0 || y == y0 || x == x0 + cw - 1 || y == y0 + ch - 1;
+                    if edge {
+                        c.edit(x, y, |old| {
+                            mix(old, ui::HIGH, if bright { 0.85 } else { 0.45 })
+                        });
+                    }
+                }
+            }
+        }
+        for (mark, color) in marks.into_iter().zip([(255, 220, 60), (90, 210, 255)]) {
+            let Some((x, y)) = mark else { continue };
+            let (x, y) = ((x * cw as f64) as i64, (y * ch as f64) as i64);
+            for d in -2..=2 {
+                c.set(x + d, y, color);
+                c.set(x, y + d, color);
+            }
+        }
+        if game.mono {
+            c.quantize(true);
+        }
+        let mut cells = Buffer::new(at.w, at.h);
+        c.compose(game.pixels, &mut cells);
+        for y in 0..at.h {
+            for x in 0..at.w {
+                b.put(at.x + x, at.y + y, cells.get(x, y));
+            }
+        }
+    }
+}
+
 /// Копоть у раненых модулей, дыры с тлеющими краями у разбитых. None: здесь дыра.
 fn damage(s: &Ship, time: f64, local: Vec2, color: Rgb) -> Option<Rgb> {
     let module = s.design.module_at(local);
@@ -1076,9 +1289,9 @@ fn barrels(s: &Ship, pose: &Pose, view: &View, c: &mut Canvas) {
             v2(spec.side, 0.0).rotate(s.guns[i].angle + pose.angle),
         );
         // После выстрела ствол откатывается.
-        let kick = (s.guns[i].cooldown / s.design.cfg.gun.reload).clamp(0.0, 1.0);
+        let kick = (s.guns[i].cooldown / spec.gun.reload).clamp(0.0, 1.0);
         let len = spec.barrel + 1.0 - kick * 0.7;
-        let half = 0.32 + s.design.cfg.gun.damage * 0.003;
+        let half = 0.32 + spec.gun.damage.min(260.0) * 0.003;
         for (x, y) in view.around(from + dir * (len / 2.0), len / 2.0 + 1.0, c) {
             let p = view.world(x, y) - from;
             let (along, across) = (p.dot(dir), dir.cross(p));
@@ -1126,6 +1339,107 @@ fn beams(game: &Game, view: &View, c: &mut Canvas) {
             if e.firing_soon() || (i + run).rem_euclid(8) < 3 {
                 let (x, y) = view.pixel(from + way * (i as f64 / steps as f64));
                 c.set(x, y, RED);
+            }
+        }
+    }
+}
+
+/// Плазма: от белой середины к краю.
+const PLASMA: [Rgb; 4] = [
+    (240, 252, 255),
+    (120, 226, 255),
+    (64, 128, 232),
+    (36, 48, 128),
+];
+
+/// Пиксели отрезка по одному на каждый шаг вдоль него, с расстоянием от начала.
+fn trail(view: &View, from: Vec2, to: Vec2, mut dot: impl FnMut(f64, i64, i64)) {
+    let (way, step) = (to - from, view.px.x.min(view.px.y));
+    let steps = (way.len() / step).ceil().max(1.0) as i64;
+    for i in 0..=steps {
+        let part = i as f64 / steps as f64;
+        let (x, y) = view.pixel(from + way * part);
+        dot(part * way.len(), x, y);
+    }
+}
+
+/// Лазер копит заряд: прицельная нить и разгорающийся сгусток на конце ствола.
+fn charges(game: &Game, view: &View, c: &mut Canvas) {
+    let run = game.time * 60.0;
+    for (ship, _, _) in painted(game).filter(|(s, _, _)| s.alive()) {
+        for (i, spec) in ship.design.guns.iter().enumerate() {
+            if ship.guns[i].charge <= 0.0 || spec.gun.beam <= 0.0 {
+                continue;
+            }
+            let share = ship.charge(i).min(1.0);
+            let (from, dir) = (ship.muzzle(i), ship.barrel(i));
+            let to = beam_end(from, dir, spec.gun.beam, &game.terrain);
+            trail(view, from, to, |d, x, y| {
+                if (d - run).rem_euclid(9.0) < 1.5 + share * 5.0 {
+                    c.set(x, y, if share > 0.8 { PLASMA[1] } else { PLASMA[2] });
+                }
+            });
+            let r = 0.6 + share * 2.2;
+            for (x, y) in view.around(from, r, c) {
+                let q = (view.world(x, y) - from).len() / r;
+                let flicker = 0.25 * unit(key(x, y, (game.time * 30.0) as u64));
+                match q + flicker {
+                    q if q < 0.45 => c.set(x, y, PLASMA[0]),
+                    q if q < 0.75 => c.set(x, y, PLASMA[1]),
+                    q if q < 1.0 => c.set(x, y, PLASMA[2]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Луч: толстый в миг выстрела, потом сужается и рассыпается точками.
+fn lances(game: &Game, view: &View, c: &mut Canvas) {
+    for b in &game.effects.beams {
+        let k = b.freshness().max(0.0);
+        let way = b.to - b.from;
+        let side = way.perp() * (1.0 / way.len().max(1e-9));
+        let half = 0.3 + 1.9 * k * k;
+        let px = view.px.x.min(view.px.y);
+        let lanes = (half / px).ceil() as i64;
+        for lane in -lanes..=lanes {
+            let off = lane as f64 * px;
+            let q = off.abs() / half;
+            if q > 1.0 {
+                continue;
+            }
+            let tone = match q + (1.0 - k) * 0.9 {
+                t if t < 0.45 => PLASMA[0],
+                t if t < 0.85 => PLASMA[1],
+                t if t < 1.3 => PLASMA[2],
+                _ => PLASMA[3],
+            };
+            trail(view, b.from + side * off, b.to + side * off, |_, x, y| {
+                if k > 0.45 || unit(key(x, y, 51)) < k * 2.2 {
+                    c.set(x, y, tone);
+                }
+            });
+        }
+    }
+}
+
+/// Варп-прыжок: кольцо схлопывается там, где корабль был, и расходится там, где он теперь.
+fn rifts(game: &Game, view: &View, c: &mut Canvas) {
+    for r in &game.effects.rifts {
+        let k = r.freshness().max(0.0);
+        trail(view, r.from, r.to, |d, x, y| {
+            if unit(key((d * 2.0) as i64, 0, 52)) < k * 0.8 {
+                c.set(x, y, if k > 0.6 { PLASMA[1] } else { PLASMA[2] });
+            }
+        });
+        for (at, size) in [(r.from, r.size * k), (r.to, r.size * (1.7 - 0.9 * k))] {
+            let thick = 0.8 + 1.8 * k;
+            for (x, y) in view.around(at, size + thick, c) {
+                let gap = ((view.world(x, y) - at).len() - size).abs() / thick;
+                if gap < 1.0 && (1.0 - gap * 0.5) * k * 1.6 > dither(x, y) {
+                    c.set(x, y, PLASMA[((gap + 1.0 - k) * 2.0).min(3.0) as usize]);
+                }
             }
         }
     }
@@ -1259,7 +1573,7 @@ mod tests {
         for ships in 0..Config::parse(DEFAULT).unwrap().ships.len() {
             let mut g = game((160, 60));
             (0..ships).for_each(|_| g.press(Key::NextShip));
-            let sprite = Sprite::new(&g.ship.design, false);
+            let sprite = Sprite::new(&g.ship.design, false, Livery::default());
             for m in &g.ship.design.modules {
                 assert!(sprite.at(m.pos + v2(0.1, 1.0)).is_some() || "=^V".contains(m.glyph));
             }
@@ -1286,6 +1600,28 @@ mod tests {
                 assert!(b.rows().any(|row| row.contains("СКОРОСТЬ")));
             }
         }
+    }
+
+    #[test]
+    fn fresh_crater_replaces_the_stored_ground() {
+        let mut g = game((120, 40));
+        g.ship.pos.x = 560.0;
+        g.camera = v2(600.0, g.terrain.height(600.0) + 10.0);
+        let shot = |r: &mut Renderer, g: &Game| {
+            let c = r.paint(g, g.view);
+            (0..c.w * c.h)
+                .map(|i| c.get(i % c.w, i / c.w))
+                .collect::<Vec<_>>()
+        };
+        let mut r = Renderer::default();
+        let clean = shot(&mut r, &g);
+        g.terrain.crater(600.0, 7.0, 1.0);
+        let dug = shot(&mut r, &g);
+        let changed = clean.iter().zip(&dug).filter(|(a, b)| a != b).count();
+        assert!(changed > 150, "{changed}");
+        assert_eq!(dug, shot(&mut Renderer::default(), &g));
+        g.terrain.heal();
+        assert_eq!(clean, shot(&mut r, &g));
     }
 
     #[test]

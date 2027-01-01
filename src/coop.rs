@@ -4,10 +4,12 @@
 use crate::forge::{Levels, ALL};
 use crate::game::{Game, Stage, DEAF_SECONDS};
 use crate::input::Key;
+use crate::livery::Livery;
 use crate::physics::{Command, Ship};
 use crate::save::{CoopSave, SeatSave};
 use crate::story::LOOKS;
 use crate::vec2::Vec2;
+use crate::yard::{self, Art};
 use serde::{Deserialize, Serialize};
 
 /// Место второго игрока: всё, что у каждого своё.
@@ -15,6 +17,12 @@ pub struct Mate {
     pub ship: Ship,
     pub(crate) index: usize,
     pub levels: Levels,
+    pub fit: Art,
+    pub invested: u32,
+    pub(crate) refit_due: bool,
+    /// Чертёж, который он прислал: номер корабля и рисунок.
+    pub(crate) wish: Option<(u8, Art)>,
+    pub livery: Livery,
     pub trophies: u32,
     /// Трофеи к началу волны.
     pub(crate) banked: u32,
@@ -57,6 +65,7 @@ pub enum Act {
     Buy(u8),
     /// Готов к бою или передумал.
     Ready(bool),
+    Warp,
 }
 
 /// Почему игра стоит.
@@ -76,6 +85,11 @@ impl Game {
             ship,
             index: 0,
             levels: Levels::default(),
+            fit: Art::new(),
+            invested: 0,
+            refit_due: false,
+            wish: None,
+            livery: Livery::default(),
             trophies: 0,
             banked: 0,
             reported: (0, 0),
@@ -107,6 +121,9 @@ impl Game {
         swap(&mut self.ship, &mut m.ship);
         swap(&mut self.index, &mut m.index);
         swap(&mut self.levels, &mut m.levels);
+        swap(&mut self.fit, &mut m.fit);
+        swap(&mut self.invested, &mut m.invested);
+        swap(&mut self.refit_due, &mut m.refit_due);
         swap(&mut self.trophies, &mut m.trophies);
         swap(&mut self.checkpoint.2, &mut m.banked);
         swap(&mut self.reported, &mut m.reported);
@@ -234,6 +251,7 @@ impl Game {
             Act::Computer if fight => self.ship.computer = !self.ship.computer,
             Act::Engine(i) if fight => self.ship.toggle_engine(i as usize),
             Act::Missile if fight => self.launch_missile(),
+            Act::Warp if fight => self.warp(),
             Act::Restart if fight => {
                 if self.anyone_alive() {
                     self.tell("РАНО: БОЙ ЕЩЁ ИДЁТ");
@@ -249,8 +267,11 @@ impl Game {
                 }
                 let n = self.cfg.ships.len();
                 let step = if act == Act::NextShip { 1 } else { n - 1 };
+                self.strip();
                 self.index = (self.index + step) % n;
                 self.refit();
+                self.refit_due = true;
+                self.visit_yard();
                 let about = self.base().about.clone();
                 if !about.is_empty() {
                     self.tell(about);
@@ -291,7 +312,8 @@ impl Game {
             Stage::Fight => match key {
                 Key::Computer => Act::Computer,
                 Key::Engine(i) => Act::Engine(i as u8),
-                Key::Missile if self.paused => return false,
+                Key::Missile | Key::Warp if self.paused => return false,
+                Key::Warp => Act::Warp,
                 Key::Missile => Act::Missile,
                 Key::Restart => Act::Restart,
                 Key::NextShip => Act::NextShip,
@@ -363,10 +385,12 @@ impl Game {
         let ((wave, kills, trophies), talked) = self.progress();
         // Посреди боя верен счёт на начало волны.
         let fighting = self.next_wave.is_none() && self.interlude.is_none();
-        let seat = |index: usize, levels, trophies| SeatSave {
+        let seat = |index: usize, levels, trophies, fit: &Art, invested| SeatSave {
             ship: self.cfg.ships[index].name.clone(),
             levels,
             trophies,
+            fit: fit.clone(),
+            invested,
         };
         let theirs = if fighting { m.banked } else { m.trophies };
         Some(CoopSave::new(
@@ -374,8 +398,8 @@ impl Game {
             (wave, kills),
             talked,
             self.looks,
-            seat(self.index, self.levels, trophies),
-            seat(m.index, m.levels, theirs),
+            seat(self.index, self.levels, trophies, &self.fit, self.invested),
+            seat(m.index, m.levels, theirs, &m.fit, m.invested),
         ))
     }
 
@@ -387,6 +411,13 @@ impl Game {
         if let Some(m) = &mut self.mate {
             (m.index, m.levels) = (index, save.mate.levels);
             (m.trophies, m.banked) = (save.mate.trophies, save.mate.trophies);
+            (m.fit, m.invested) = (save.mate.fit.clone(), save.mate.invested);
+            let base = &self.cfg.ships[index];
+            if base.name != save.mate.ship || !yard::faults(base, &m.fit, &self.cfg).is_empty() {
+                m.trophies += m.invested;
+                (m.banked, m.invested) = (m.trophies, 0);
+                m.fit.clear();
+            }
         }
         self.resume(&save.solo());
     }

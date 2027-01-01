@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::ship::{Design, MassProps, ModuleKind};
 use crate::terrain::Terrain;
 use crate::vec2::{v2, Vec2};
+use crate::yard;
 use std::f64::consts::{PI, TAU};
 
 pub const TICK_HZ: u64 = 120;
@@ -35,6 +36,10 @@ pub struct Gun {
     /// Поворот ствола от направления наружу, рад, в осях корабля.
     pub angle: f64,
     pub cooldown: f64,
+    /// Снаряды в своём погребе; у штатных орудий погреб общий.
+    pub ammo: u32,
+    /// Сколько секунд копится луч.
+    pub charge: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +72,8 @@ pub struct Ship {
     pub ammo: u32,
     pub missiles: u32,
     pub missile_cooldown: f64,
+    /// Через сколько можно прыгнуть ещё раз.
+    pub warp_cooldown: f64,
     /// Мостик или большая часть корпуса потеряны: корабль неуправляем и падает.
     pub dead: bool,
     /// Остаток пустотного щита.
@@ -79,6 +86,16 @@ pub struct Ship {
     pub(crate) ground_time: f64,
     pub(crate) air_time: f64,
     pub(crate) hit_cooldown: f64,
+    /// Корпус скользит по грунту: где и с какой скоростью.
+    pub(crate) scrape: Option<(f64, f64)>,
+}
+
+fn full_guns(design: &Design) -> Vec<Gun> {
+    let full = |g: &crate::ship::GunSpec| Gun {
+        ammo: if g.shared { 0 } else { g.gun.ammo },
+        ..Gun::default()
+    };
+    design.guns.iter().map(full).collect()
 }
 
 impl Ship {
@@ -100,20 +117,23 @@ impl Ship {
             hp: (design.modules.iter())
                 .map(|m| m.kind.strength() * design.cfg.armor)
                 .collect(),
-            guns: vec![Gun::default(); design.guns.len()],
+            guns: full_guns(&design),
             ammo: design.cfg.gun.ammo,
             missiles: design.cfg.missiles,
             missile_cooldown: 0.0,
+            warp_cooldown: 0.0,
             dead: false,
-            shield: design.cfg.shield,
+            shield: 0.0,
             shield_flash: 0.0,
             shield_wait: 0.0,
             props,
             ground_time: 0.0,
             air_time: 1.0,
             hit_cooldown: 0.0,
+            scrape: None,
             design,
         };
+        ship.shield = ship.shield_limit();
         // Появляемся уже с тягой висения, чтобы не проседать на старте.
         for _ in 0..20 {
             ship.control(Command::default(), cfg);
@@ -205,10 +225,13 @@ impl Ship {
 
     /// Один шаг длиной `DT`.
     pub fn step(&mut self, cmd: Command, cfg: &Config, terrain: &Terrain) -> Option<Event> {
+        self.scrape = None;
         if self.crashed {
+            self.settle(terrain);
             return None;
         }
         self.missile_cooldown = (self.missile_cooldown - DT).max(0.0);
+        self.warp_cooldown = (self.warp_cooldown - DT).max(0.0);
         self.recover();
         self.props = self.design.mass_props(self.fuel);
         self.update_heat(cmd, cfg);
@@ -389,6 +412,24 @@ impl Ship {
         }
     }
 
+    /// Обломок оседает, если грунт под ним выбило.
+    fn settle(&mut self, terrain: &Terrain) {
+        const SINK: f64 = 12.0;
+        let gap = |c: &Vec2| {
+            let p = self.to_world(*c);
+            p.y - terrain.height(p.x)
+        };
+        let gap = self
+            .design
+            .contacts
+            .iter()
+            .map(gap)
+            .fold(f64::MAX, f64::min);
+        if gap > 0.0 && gap < f64::MAX {
+            self.pos.y -= gap.min(SINK * DT);
+        }
+    }
+
     fn collide(&mut self, cfg: &Config, terrain: &Terrain) -> Option<Event> {
         self.hit_cooldown = (self.hit_cooldown - DT).max(0.0);
         let mut deepest: Option<(f64, Vec2)> = None;
@@ -431,6 +472,8 @@ impl Ship {
             self.engines.iter_mut().for_each(|e| e.level = 0.0);
             return Some(Event::Crash(point));
         }
+        let slide = (speed_at(self, point - self.pos).dot(-terrain.normal(point.x).perp())).abs();
+        self.scrape = (slide > 3.0).then_some((point.x, slide));
         let hard = impact >= cfg.world.land_speed;
         let bounce = if hard { 0.35 } else { 0.0 };
 
@@ -509,7 +552,7 @@ impl Ship {
     }
     /// Доля уцелевшей прочности.
     pub fn integrity(&self) -> f64 {
-        let full: f64 = (self.design.modules.iter())
+        let full: f64 = (self.design.whole().modules.iter())
             .map(|m| m.kind.strength() * self.design.cfg.armor)
             .sum();
         self.hp.iter().sum::<f64>() / full
@@ -539,7 +582,7 @@ impl Ship {
         let mut queue = vec![(module, damage)];
         let near = self.near(self.design.modules[module].pos, 4.1);
         queue.extend(near.into_iter().map(|(j, _)| (j, damage * SPLASH)));
-        self.wound(queue)
+        self.wound_all(queue)
     }
 
     /// Взрыв рядом или внутри корабля: к краю радиуса урон спадает.
@@ -552,7 +595,7 @@ impl Ship {
         let hits = near
             .into_iter()
             .map(|(j, d)| (j, damage * (1.0 - d / radius)));
-        self.wound(hits.collect())
+        self.wound_all(hits.collect())
     }
 
     /// Модули ближе `r` к точке рисунка и расстояния до них.
@@ -564,8 +607,14 @@ impl Ship {
     }
 
     /// Раздаёт урон модулям; взорвавшиеся баки ранят соседей.
-    fn wound(&mut self, mut queue: Vec<(usize, f64)>) -> Vec<Vec2> {
+    fn wound_all(&mut self, queue: Vec<(usize, f64)>) -> Vec<Vec2> {
+        self.wound(queue, true)
+    }
+
+    /// `chain`: взрыв бака ранит соседей. Луч выжигает топливо, не раскидывая корпус.
+    pub(crate) fn wound(&mut self, mut queue: Vec<(usize, f64)>, chain: bool) -> Vec<Vec2> {
         const TANK_BLAST: f64 = 25.0;
+        const AMMO_BLAST: f64 = 45.0;
         let tanks = (self.design.modules.iter())
             .filter(|m| m.kind == ModuleKind::Tank)
             .count() as f64;
@@ -580,11 +629,24 @@ impl Ship {
                 continue;
             }
             self.destroyed[i] = true;
-            if self.design.modules[i].kind == ModuleKind::Tank && self.fuel > 0.0 {
-                self.fuel = (self.fuel - self.design.fuel_capacity / tanks).max(0.0);
+            let power = match self.design.modules[i].kind {
+                ModuleKind::Tank if self.fuel > 0.0 => {
+                    self.fuel = (self.fuel - self.design.fuel_capacity / tanks).max(0.0);
+                    TANK_BLAST
+                }
+                ModuleKind::Silo if self.missiles > 0 => {
+                    self.missiles = self.missiles.saturating_sub(yard::SILO);
+                    AMMO_BLAST
+                }
+                ModuleKind::Magazine if self.rounds().0 > 0 => AMMO_BLAST,
+                _ => 0.0,
+            };
+            if power > 0.0 {
                 blasts.push(self.to_world(self.design.modules[i].pos));
-                let near = self.near(self.design.modules[i].pos, 4.5);
-                queue.extend(near.into_iter().map(|(j, _)| (j, TANK_BLAST)));
+                if chain {
+                    let near = self.near(self.design.modules[i].pos, 4.5);
+                    queue.extend(near.into_iter().map(|(j, _)| (j, power)));
+                }
             }
         }
         self.check_losses();
@@ -601,10 +663,22 @@ impl Ship {
         self.hp[module] < self.full(module) * 0.5
     }
 
+    /// Целых модулей этого вида.
+    fn working(&self, kind: ModuleKind) -> f64 {
+        (self.design.modules.iter().zip(&self.destroyed))
+            .filter(|(m, broken)| m.kind == kind && !**broken)
+            .count() as f64
+    }
+
+    /// Сколько щита держат кузня и целые генераторы.
+    pub fn shield_limit(&self) -> f64 {
+        self.design.cfg.shield + yard::GENERATOR * self.working(ModuleKind::Generator)
+    }
+
     /// Щит принимает удар первым. Возвращает урон, который прошёл дальше.
-    fn absorb(&mut self, damage: f64) -> f64 {
+    pub(crate) fn absorb(&mut self, damage: f64) -> f64 {
         const RECHARGE_DELAY: f64 = 4.0;
-        if self.design.cfg.shield <= 0.0 || self.dead {
+        if self.shield_limit() <= 0.0 || self.dead {
             return damage;
         }
         self.shield_wait = RECHARGE_DELAY;
@@ -621,18 +695,20 @@ impl Ship {
         const RECHARGE_SECONDS: f64 = 6.0;
         self.shield_flash = (self.shield_flash - DT).max(0.0);
         self.shield_wait = (self.shield_wait - DT).max(0.0);
-        let limit = self.design.cfg.shield;
+        let limit = self.shield_limit();
         if self.shield_wait <= 0.0 && !self.dead {
             self.shield = (self.shield + limit / RECHARGE_SECONDS * DT).min(limit);
         }
-        if self.design.cfg.servitors <= 0.0 || self.dead {
+        let servitors =
+            self.design.cfg.servitors + yard::WORKSHOP * self.working(ModuleKind::Workshop);
+        if servitors <= 0.0 || self.dead {
             return;
         }
         let need = |i: usize| {
             let share = self.hp[i] / self.full(i);
             let vital = !matches!(
                 self.design.modules[i].kind,
-                ModuleKind::Hull | ModuleKind::Tank
+                ModuleKind::Hull | ModuleKind::Tank | ModuleKind::Armor
             );
             // Меньше: важнее. Целому модулю помощь не нужна.
             (share < 0.999).then_some(share + if vital { 0.0 } else { 1.0 })
@@ -642,7 +718,7 @@ impl Ship {
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let Some((i, _)) = worst else { return };
         let torn = self.torn(i);
-        self.hp[i] = (self.hp[i] + self.design.cfg.servitors * DT).min(self.full(i));
+        self.hp[i] = (self.hp[i] + servitors * DT).min(self.full(i));
         if !torn || self.torn(i) {
             return;
         }
@@ -662,6 +738,16 @@ impl Ship {
         self.engines.iter_mut().for_each(|e| e.broken = true);
     }
 
+    /// Полные баки и погреба.
+    pub fn resupply(&mut self) {
+        self.fuel = self.design.fuel_capacity;
+        self.ammo = self.design.cfg.gun.ammo;
+        self.missiles = self.design.cfg.missiles;
+        for (g, spec) in self.guns.iter_mut().zip(&self.design.guns) {
+            g.ammo = if spec.shared { 0 } else { spec.gun.ammo };
+        }
+    }
+
     /// Ремонт и заправка между волнами.
     pub fn repair(&mut self) {
         for (i, m) in self.design.modules.iter().enumerate() {
@@ -669,10 +755,8 @@ impl Ship {
             self.destroyed[i] = false;
         }
         self.engines.iter_mut().for_each(|e| e.broken = false);
-        self.fuel = self.design.fuel_capacity;
-        self.ammo = self.design.cfg.gun.ammo;
-        self.missiles = self.design.cfg.missiles;
-        self.shield = self.design.cfg.shield;
+        self.resupply();
+        self.shield = self.shield_limit();
     }
 }
 

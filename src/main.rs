@@ -7,6 +7,9 @@ use crossterm::{cursor, execute};
 use moonfleet::audio::{Audio, Cue, Sound};
 use moonfleet::clipboard;
 use moonfleet::config::{Config, Pixels};
+use moonfleet::deck::{self, Deck, Look};
+use moonfleet::dock::{Dock, Done, Purse};
+use moonfleet::drill::Drill;
 use moonfleet::game::{Game, Stage};
 use moonfleet::input::{shift_down, Input, Key};
 use moonfleet::menu::{Code, Menu, Order, Page};
@@ -14,12 +17,14 @@ use moonfleet::music::{Mood, Music};
 use moonfleet::net;
 use moonfleet::physics::{Clock, Command, DT};
 use moonfleet::reach::{self, Door, Invite};
-use moonfleet::render::Renderer;
+use moonfleet::render::{Renderer, Slip};
 use moonfleet::save::{self, Slot, SLOTS};
 use moonfleet::screen::{Buffer, Printer};
 use moonfleet::settings::{self, Settings};
 use moonfleet::title::{self, Title};
+use moonfleet::ui;
 use moonfleet::wire::{self, Session, Trouble};
+use moonfleet::yard;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -281,7 +286,11 @@ impl Drop for TerminalGuard {
 fn restore() {
     // Ошибки не важны: делаем всё, что получится.
     #[cfg(not(windows))]
-    let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        io::stdout(),
+        event::PopKeyboardEnhancementFlags,
+        event::DisableBracketedPaste
+    );
     let _ = execute!(io::stdout(), DisableFocusChange);
     let _ = execute!(io::stdout(), DisableMouseCapture);
     let _ = execute!(io::stdout(), cursor::Show, LeaveAlternateScreen);
@@ -296,6 +305,8 @@ fn enable_releases() -> bool {
 
 #[cfg(not(windows))]
 fn enable_releases() -> bool {
+    // Вставка приходит одним куском, а не нажатиями.
+    let _ = execute!(io::stdout(), event::EnableBracketedPaste);
     use event::KeyboardEnhancementFlags as F;
     if !terminal::supports_keyboard_enhancement().unwrap_or(false) {
         return false;
@@ -322,6 +333,15 @@ struct App {
     /// Идёт игра, а не картинка главного меню.
     playing: bool,
     menu: Option<Menu>,
+    dock: Option<Dock>,
+    /// Мостик живёт, пока открыта игра: вещи и разговоры остаются как были.
+    deck: Deck,
+    /// Последний выбор в тренировочном ангаре.
+    drill: Drill,
+    /// Игрок сейчас на мостике.
+    aboard: bool,
+    /// Верфь или мостик открыты прямо из игры: закрыть вместе с меню.
+    quick: bool,
     slot: Option<usize>,
     keeper: Option<Keeper>,
     session: Option<Session>,
@@ -362,6 +382,12 @@ impl App {
             a.connect(music.ring.clone());
             Some(music)
         });
+        // В ангаре сразу предлагаем лучевое орудие: в кампании на него ещё копить.
+        let drill = Drill {
+            ship: cfg.ships.len().min(2) - 1,
+            weapon: cfg.weapons.iter().position(|w| w.gun.beam > 0.0),
+            ..Drill::default()
+        };
         let mut app = App {
             game: Game::new(cfg.clone(), view),
             cfg,
@@ -375,6 +401,11 @@ impl App {
             music,
             playing: false,
             menu: None,
+            dock: None,
+            deck: Deck::new(),
+            drill,
+            aboard: false,
+            quick: false,
             slot: None,
             keeper: None,
             session: None,
@@ -410,6 +441,8 @@ impl App {
     fn apply(&mut self) {
         self.game.pixels = self.pixels();
         (self.game.zoom, self.game.mono) = (self.settings.zoom, self.settings.mono);
+        self.game.livery = self.settings.livery;
+        self.game.designs = self.settings.designs.clone();
         self.game.fps = self.settings.fps.then(|| self.game.fps.unwrap_or(0.0));
     }
 
@@ -458,11 +491,138 @@ impl App {
         };
         let mut menu = Menu::new(page, self.slots(), self.settings.clone());
         menu.current = self.slot;
+        menu.ships = self.game.cfg.ships.iter().map(|s| s.name.clone()).collect();
+        menu.ship = self.game.ship_index();
+        menu.arms = self.cfg.weapons.iter().map(|w| w.name.clone()).collect();
+        menu.foes = self.cfg.enemies.iter().map(|e| e.name.clone()).collect();
+        menu.drilling = self.game.drill.is_some();
+        // В бою корабль могли сменить клавишей.
+        menu.drill = self.game.drill.as_ref().map_or(self.drill, |s| s.drill);
         self.menu = Some(menu);
+    }
+
+    /// Верфь поверх меню. Из игры меню открывается только ради неё.
+    fn open_dock(&mut self) {
+        // С мостика на верфь ходят, не покидая мостика.
+        if !self.aboard {
+            self.quick = self.menu.is_none();
+        }
+        if self.menu.is_none() {
+            self.open_menu();
+        }
+        let ship = self.menu.as_ref().map_or(0, |m| m.ship);
+        self.lay_keel(ship);
+    }
+
+    fn lay_keel(&mut self, ship: usize) {
+        let game = &self.game;
+        let purse = (self.playing && game.campaign).then_some(Purse {
+            trophies: game.trophies,
+            invested: game.invested,
+        });
+        // Корабль и настройки боя у второго игрока от создателя.
+        let ship = if self.playing {
+            game.ship_index()
+        } else {
+            ship
+        };
+        let design = self.settings.designs.get(&game.cfg.ships[ship].name);
+        self.dock = Some(Dock::new(&game.cfg, ship, design, self.playing, purse));
+    }
+
+    /// Мостик поверх меню, как и верфь.
+    fn board(&mut self) {
+        self.quick = self.menu.is_none();
+        if self.quick {
+            self.open_menu();
+        }
+        let past = self.menu.as_ref().map_or(0, Menu::progress);
+        let wave = if self.playing { self.game.wave } else { past };
+        self.deck.enter(wave);
+        self.aboard = true;
+    }
+
+    /// Мостик на экране: верфи поверх него нет.
+    fn strolling(&self) -> bool {
+        self.aboard && self.dock.is_none() && self.menu.is_some()
+    }
+
+    fn after_deck(&mut self, done: Option<deck::Done>) {
+        match done {
+            None => {}
+            Some(deck::Done::Yard) => self.open_dock(),
+            Some(deck::Done::Leave) => {
+                self.aboard = false;
+                if self.quick {
+                    self.close_menu();
+                }
+            }
+        }
+    }
+
+    /// Верфь на экране; из неё можно уйти в раскраску и вернуться.
+    fn docked(&self) -> bool {
+        let painting = |m: &Menu| m.page() == Page::Hangar;
+        self.dock.is_some() && !self.menu.as_ref().is_some_and(painting)
+    }
+
+    /// Щелчки верфи, смена корабля и выход из неё.
+    fn after_dock(&mut self, was: usize, done: Option<Done>) {
+        let Some(dock) = &mut self.dock else { return };
+        let (ship, clicked) = (dock.ship, std::mem::take(&mut dock.clicked));
+        if clicked && !self.game.muted {
+            if let Some(audio) = &self.audio {
+                audio.play(Cue {
+                    sound: Sound::Click,
+                    pan: 0.0,
+                    gain: 0.8,
+                });
+            }
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.ship = ship;
+        }
+        if ship != was {
+            self.lay_keel(ship);
+        }
+        match done {
+            None => return,
+            Some(Done::Paint) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.open(Page::Hangar);
+                }
+                return;
+            }
+            Some(Done::Leave) => {}
+            Some(Done::Build { ship, art }) => {
+                let base = &self.game.cfg.ships[ship];
+                if yard::stock(base, &art) {
+                    self.settings.designs.remove(&base.name);
+                } else {
+                    self.settings.designs.insert(base.name.clone(), art);
+                }
+                self.apply();
+                self.write_settings();
+                if let Some(s) = &self.game.drill {
+                    // Чертёж смотрят со своими орудиями, а не с пробными.
+                    let weapon = None;
+                    let drill = Drill { weapon, ..s.drill };
+                    self.game.set_drill(drill);
+                } else if self.playing {
+                    self.game.order_refit();
+                }
+            }
+        }
+        self.dock = None;
+        if self.quick && !self.aboard {
+            self.close_menu();
+        }
     }
 
     fn close_menu(&mut self) {
         self.menu = None;
+        self.dock = None;
+        self.aboard = false;
         (self.door, self.opening) = (None, None);
         if std::mem::take(&mut self.held) {
             self.release = Some(Instant::now() + PAUSE_TRAVEL);
@@ -491,6 +651,19 @@ impl App {
         self.playing = true;
         self.close_menu();
         Ok(())
+    }
+
+    /// Тренировка в ангаре: без кампании и без сохранений. Идущая начинается заново.
+    fn practise(&mut self, drill: Drill) {
+        if self.game.drill.is_some() {
+            self.game.set_drill(drill);
+        } else {
+            self.renew();
+            self.game.enter_hall(drill);
+            self.playing = true;
+        }
+        self.drill = drill;
+        self.close_menu();
     }
 
     fn play_coop(&mut self, session: Session) {
@@ -573,7 +746,8 @@ impl App {
                     menu.paste(text.trim());
                     Ok(())
                 }
-                _ => Err("В буфере обмена нет текста".into()),
+                _ if cfg!(windows) => Err("В буфере обмена нет текста".into()),
+                _ => Err("Не вставилось: вставьте клавишами терминала, Ctrl+Shift+V".into()),
             },
             Order::Tune => {
                 if let Some(menu) = &self.menu {
@@ -581,6 +755,18 @@ impl App {
                 }
                 self.apply();
                 self.write_settings();
+                Ok(())
+            }
+            Order::Yard => {
+                self.open_dock();
+                Ok(())
+            }
+            Order::Bridge => {
+                self.board();
+                Ok(())
+            }
+            Order::Drill(drill) => {
+                self.practise(drill);
                 Ok(())
             }
             Order::NextTrack => {
@@ -663,6 +849,20 @@ impl App {
     }
 
     fn key(&mut self, ev: KeyEvent, fresh: Option<Key>) {
+        if self.strolling() {
+            match fresh {
+                Some(Key::Abort) => self.game.quit = true,
+                Some(key @ (Key::Mute | Key::Mono | Key::Pixels | Key::Fps)) => {
+                    self.game.press(key)
+                }
+                _ if ev.kind == KeyEventKind::Release => {}
+                _ => {
+                    let done = self.deck.press(ev.code, fresh.is_some());
+                    self.after_deck(done);
+                }
+            }
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             if self.game.boot > 0.0 {
                 match fresh {
@@ -673,6 +873,16 @@ impl App {
                 return;
             }
             if ev.kind == KeyEventKind::Release {
+                return;
+            }
+            if self.dock.is_some() && menu.page() != Page::Hangar {
+                if fresh == Some(Key::Abort) {
+                    self.game.quit = true;
+                } else if let Some(dock) = &mut self.dock {
+                    let was = dock.ship;
+                    let done = dock.press(ev.code, fresh.is_some());
+                    self.after_dock(was, done);
+                }
                 return;
             }
             let was = menu.chosen();
@@ -693,6 +903,14 @@ impl App {
             Key::Quit if (fight || held_up) && self.scene.elapsed() < CALM => {}
             Key::Quit if fight || held_up => self.open_menu(),
             Key::Menu => self.open_menu(),
+            Key::Training if self.game.drill.is_some() => {
+                self.open_menu();
+                if let Some(menu) = &mut self.menu {
+                    menu.open(Page::Drill);
+                }
+            }
+            Key::Yard => self.open_dock(),
+            Key::Bridge => self.board(),
             _ => self.game.press(key),
         }
     }
@@ -721,6 +939,11 @@ impl App {
 
     /// Мышь в меню. false: меню нет, разбирает игра.
     fn mouse(&mut self, kind: MouseEventKind) -> bool {
+        if self.strolling() {
+            let done = self.deck.mouse(kind, self.game.view, self.game.aim);
+            self.after_deck(done);
+            return true;
+        }
         let Some(menu) = &mut self.menu else {
             return false;
         };
@@ -729,6 +952,12 @@ impl App {
             if down {
                 self.game.boot = 0.0;
             }
+            return true;
+        }
+        if let Some(dock) = self.dock.as_mut().filter(|_| menu.page() != Page::Hangar) {
+            let was = dock.ship;
+            dock.mouse(kind, self.game.view, self.game.aim);
+            self.after_dock(was, None);
             return true;
         }
         let was = menu.chosen();
@@ -761,6 +990,10 @@ impl App {
     /// Время идёт: бой, сеть или картинка меню.
     fn tick(&mut self, ticks: u32, cmd: Command) {
         self.check_door();
+        if self.strolling() {
+            let stick = (cmd.thrust.x, cmd.thrust.y);
+            self.deck.step(ticks as f64 * DT, stick, cmd.boost);
+        }
         let still = self.menu.is_some();
         let cmd = if still { Command::default() } else { cmd };
         if !self.playing {
@@ -801,7 +1034,8 @@ impl App {
 
     /// Отдаёт накопленные звуки, гул двигателей и пожелания к музыке.
     fn sound(&mut self) {
-        let cues = std::mem::take(&mut self.game.cues);
+        let mut cues = std::mem::take(&mut self.game.cues);
+        cues.append(&mut self.deck.cues);
         let Some(audio) = &self.audio else { return };
         let game = &self.game;
         let fighting = self.playing && matches!(game.stage, Stage::Fight);
@@ -818,7 +1052,7 @@ impl App {
         let tuning = matches!(self.menu.as_ref().map(Menu::page), Some(Page::Settings));
         let hush = match () {
             _ if game.muted => 0.0,
-            _ if self.playing && stopped && !tuning => 0.45,
+            _ if self.playing && stopped && !tuning && !self.aboard => 0.45,
             _ => 1.0,
         };
         audio.volumes(music * hush, effects);
@@ -834,6 +1068,7 @@ impl App {
         let game = &self.game;
         let waves = &game.cfg.battle.waves;
         match game.stage {
+            _ if self.aboard => Mood::Calm,
             _ if !self.playing => Mood::Menu,
             Stage::Talk(_) | Stage::Forge(_) => Mood::Calm,
             Stage::Fight if game.wave == 0 || waves.is_empty() => Mood::Battle,
@@ -867,6 +1102,7 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
     let mut app = app((w as usize, h as usize));
     let mut renderer = Renderer::default();
     let mut cover = Title::default();
+    let mut slip = Slip::default();
     let mut frame = Buffer::new(w as usize, h as usize);
     // Объявлен после охраны терминала, поэтому заканчивает вывод до неё.
     let screen = Printer::new(io::stdout());
@@ -920,7 +1156,8 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
                 }
                 Event::Paste(text) => {
                     if let Some(menu) = app.menu.as_mut().filter(|m| m.typing()) {
-                        menu.paste(&text);
+                        menu.field.clear();
+                        menu.paste(text.trim());
                     }
                 }
             }
@@ -939,11 +1176,25 @@ fn run(app: impl FnOnce((usize, usize)) -> App) -> io::Result<()> {
         app.tick(ticks, input.command());
         app.remember();
         app.sound();
-        if app.playing || app.game.boot > 0.0 {
+        if (app.playing && !app.aboard) || app.game.boot > 0.0 {
             renderer.draw(&app.game, &mut frame);
         }
-        if let Some(menu) = app.menu.as_ref().filter(|_| app.game.boot <= 0.0) {
-            cover.draw(menu, &app.game, app.playing, &mut frame);
+        if app.strolling() {
+            let look = Look {
+                looks: app.game.looks,
+                pixels: app.game.pixels,
+                mono: app.game.mono,
+            };
+            app.deck.draw(look, &mut frame);
+            if let Some(fps) = app.game.fps {
+                let at = frame.w as i64 - 9;
+                frame.text(at, 0, &format!("FPS {fps:>3.0}"), ui::MID);
+            }
+        } else if let Some(menu) = app.menu.as_ref().filter(|_| app.game.boot <= 0.0) {
+            match app.dock.as_ref().filter(|_| app.docked()) {
+                Some(dock) => dock.draw(&app.game, &mut slip, &mut frame),
+                None => cover.draw(menu, &app.game, app.playing, &mut frame),
+            }
         }
         screen.show(&mut frame)?;
         frames += 1;
@@ -1065,7 +1316,9 @@ fn detect_pixels() -> Pixels {
     let term = std::env::var("TERM").unwrap_or_default();
     if has("WT_SESSION")
         || ["ghostty", "WezTerm"].contains(&program.as_str())
-        || ["xterm-kitty", "foot"].contains(&term.as_str())
+        || ["xterm-kitty", "xterm-ghostty", "foot"]
+            .iter()
+            .any(|name| term.starts_with(name))
     {
         Pixels::Octant
     } else if program.is_empty() && cfg!(windows) && behind_terminal() {
@@ -1108,7 +1361,11 @@ fn confirm_fallback() -> io::Result<bool> {
     for (y, line) in [
         "Этот терминал не сообщает об отпускании клавиш.",
         "Тяга будет выключаться с задержкой 0.6 с, а несколько клавиш сразу могут не сработать.",
-        "Лучше запустить игру в Windows Terminal, kitty, foot, WezTerm или Ghostty.",
+        if cfg!(windows) {
+            "Лучше запустить игру в Windows Terminal."
+        } else {
+            "Лучше запустить игру в kitty, Ghostty, foot или Alacritty."
+        },
         "",
         "Enter: играть так, Esc: выйти.",
     ]

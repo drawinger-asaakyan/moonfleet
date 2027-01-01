@@ -36,6 +36,39 @@ pub enum Kind {
     Smoke,
     /// Вспышка у дула и на броне.
     Flash,
+    /// Варп-искра: светится и не падает.
+    Ether,
+}
+
+/// Гаснущий след луча.
+pub struct Beam {
+    pub from: Vec2,
+    pub to: Vec2,
+    age: f64,
+}
+
+/// След прыжка: кольца на обоих концах.
+pub struct Rift {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub size: f64,
+    age: f64,
+}
+
+const BEAM_LIFE: f64 = 0.5;
+const RIFT_LIFE: f64 = 0.55;
+
+impl Beam {
+    /// 1 в миг выстрела, 0 в конце.
+    pub fn freshness(&self) -> f64 {
+        1.0 - self.age / BEAM_LIFE
+    }
+}
+
+impl Rift {
+    pub fn freshness(&self) -> f64 {
+        1.0 - self.age / RIFT_LIFE
+    }
 }
 
 pub struct Particle {
@@ -55,6 +88,8 @@ impl Particle {
 
 pub struct Effects {
     pub particles: Vec<Particle>,
+    pub beams: Vec<Beam>,
+    pub rifts: Vec<Rift>,
     rng: Rng,
 }
 
@@ -66,6 +101,8 @@ impl Default for Effects {
     fn default() -> Self {
         Effects {
             particles: Vec::new(),
+            beams: Vec::new(),
+            rifts: Vec::new(),
             rng: Rng(7),
         }
     }
@@ -98,6 +135,36 @@ impl Effects {
                     Kind::Spark
                 },
             );
+        }
+    }
+
+    pub fn beam(&mut self, from: Vec2, to: Vec2) {
+        self.beams.push(Beam { from, to, age: 0.0 });
+    }
+
+    /// Прыжок: искры схлопываются там, где корабль исчез, и разлетаются там, где появился.
+    pub fn warp(&mut self, from: Vec2, to: Vec2, size: f64) {
+        let age = 0.0;
+        self.rifts.push(Rift {
+            from,
+            to,
+            size,
+            age,
+        });
+        for i in 0..70 {
+            let turn = self.rng.range(0.0, std::f64::consts::TAU);
+            let (out, life) = (v2(1.0, 0.0).rotate(turn), self.rng.range(0.25, 0.9));
+            let speed = self.rng.range(0.4, 1.6) * size;
+            if i % 2 == 0 {
+                self.spawn(from + out * size, out * -speed, life, Kind::Ether);
+            } else {
+                self.spawn(
+                    to + out * size * 0.3,
+                    out * (speed * 1.8),
+                    life,
+                    Kind::Ether,
+                );
+            }
         }
     }
 
@@ -138,6 +205,12 @@ impl Effects {
 
     /// Дым и огонь из пробоин.
     pub fn smoulder(&mut self, ship: &Ship) {
+        // Края реза тоже дымят.
+        if ship.design.cut.is_some() && self.rng.unit() < 0.06 {
+            let i = (self.rng.unit() * ship.design.modules.len() as f64) as usize;
+            let at = ship.to_world(ship.design.modules[i].pos);
+            self.spawn(at, ship.vel * 0.4, 0.9, Kind::Smoke);
+        }
         let holes = ship.destroyed.iter().filter(|d| **d).count();
         if holes == 0 || self.rng.unit() > 0.06 + holes as f64 * 0.012 {
             return;
@@ -199,5 +272,9 @@ impl Effects {
             }
         }
         self.particles.retain(|p| p.age < p.life);
+        self.beams.iter_mut().for_each(|b| b.age += DT);
+        self.beams.retain(|b| b.age < BEAM_LIFE);
+        self.rifts.iter_mut().for_each(|r| r.age += DT);
+        self.rifts.retain(|r| r.age < RIFT_LIFE);
     }
 }
