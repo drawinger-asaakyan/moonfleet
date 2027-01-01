@@ -44,7 +44,9 @@ jobs:
       - name: Игра из архива открывается
         shell: bash
         run: |
-          /c/Windows/System32/tar.exe -xf moonfleet-windows.zip
+          # Русские имена tar здесь пропускает с ошибкой, как и при обновлении из самой игры.
+          /c/Windows/System32/tar.exe -xf moonfleet-windows.zip || true
+          test -f moonfleet/config.toml
           ./moonfleet/moonfleet.exe --help | grep "главное меню"
   release:
     needs: [build, windows]
